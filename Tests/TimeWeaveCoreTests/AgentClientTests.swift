@@ -4,6 +4,150 @@ import Network
 @testable import TimeWeaveCore
 
 final class AgentClientTests: XCTestCase, @unchecked Sendable {
+    func testRegisterLoginLogoutUseSeparateCredentialsAndPreservePassword() async throws {
+        let token = String(repeating: "A", count: 43)
+        let password = " 密码包含空格 12345 "
+        let paired = AgentClient(session: stubSession(), baseURL: URL(string: "https://agent.example.com")!, accessToken: "paired")
+        StubURLProtocol.set { request in
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
+            let auth = request.value(forHTTPHeaderField: "Authorization")
+            if request.url?.path == "/v1/accounts/logout" {
+                XCTAssertEqual(auth, "Bearer " + token)
+                XCTAssertEqual(try requestBodyData(request), Data("{}".utf8))
+                return (204, Data())
+            }
+            let register = request.url?.path == "/v1/accounts/register"
+            if !register { XCTAssertEqual(request.url?.path, "/v1/accounts/login") }
+            XCTAssertEqual(auth, register ? "Bearer paired" : nil)
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: requestBodyData(request)) as? [String: Any])
+            XCTAssertEqual(Set(body.keys), ["schema_version", "username", "password"])
+            XCTAssertEqual(body["schema_version"] as? Int, 1)
+            XCTAssertEqual((body["username"] as? String)?.lowercased(), "alice_01")
+            XCTAssertEqual(body["password"] as? String, password)
+            return (register ? 201 : 200, Data(#"{"schema_version":1,"account_id":"user_alice_01","username":"alice_01","access_token":"\#(token)"}"#.utf8))
+        }
+        let expected = AccountSession(accountID: "user_alice_01", username: "alice_01", accessToken: token)
+        for register in [true, false] {
+            let user = try await paired.signIn(username: "Alice_01", password: password, register: register)
+            XCTAssertEqual(user, expected)
+        }
+        try await AgentClient(session: paired.session, baseURL: paired.baseURL, accessToken: token).signOut()
+    }
+
+    func testLoginRejectsMismatchedAccountAndInvalidTokenOrSchema() async throws {
+        let token = String(repeating: "A", count: 43)
+        for response in [
+            #"{"schema_version":1,"account_id":"user_bob","username":"bob","access_token":"\#(token)"}"#,
+            #"{"schema_version":1,"account_id":"remote","username":"alice","access_token":"\#(token)"}"#,
+            #"{"schema_version":2,"account_id":"user_alice","username":"alice","access_token":"\#(token)"}"#,
+            #"{"schema_version":1,"account_id":"user_alice","username":"alice","access_token":"missing"}"#
+        ] {
+            let client = client { _ in (200, Data(response.utf8)) }
+            do {
+                _ = try await client.signIn(username: "alice", password: "password 123", register: false)
+                XCTFail("Accepted invalid account response")
+            } catch let error as AgentClientError { XCTAssertEqual(error, .invalidResponse) }
+        }
+    }
+
+    func testPrivateRequestsRejectLocalServicesAndRequireCredentialsBeforeUpload() async throws {
+        let anonymous = client { _ in
+            XCTFail("No password or ledger should have been sent")
+            return (500, Data())
+        }
+        let local = AgentClient(session: anonymous.session, baseURL: URL(string: "https://localhost")!, accessToken: "paired")
+        do {
+            _ = try await local.signIn(username: "alice", password: "password 123", register: false)
+            XCTFail("Accepted localhost")
+        } catch let error as AgentClientError { XCTAssertFalse(error.retryable) }
+        for client in [anonymous, local] {
+            do {
+                _ = try await client.uploadLedger(TimeLedger(), accountID: "remote", baseRevision: 0)
+                XCTFail("Sent a ledger without an authenticated remote service")
+            } catch let error as AgentClientError { XCTAssertFalse(error.retryable) }
+        }
+    }
+
+    func testExpiredSessionCanStillSignOut() async throws {
+        let client = AgentClient(session: stubSession(), baseURL: URL(string: "https://agent.example.com")!, accessToken: "expired")
+        StubURLProtocol.set { _ in (401, Data()) }
+        try await client.signOut()
+    }
+
+    func testLedgerUploadPreservesEntriesAndNotesWithoutTransferringActiveTimer() async throws {
+        let client = AgentClient(session: stubSession(), baseURL: URL(string: "https://agent.example.com")!, accessToken: "session")
+        var ledger = TimeLedger()
+        let start = Date(timeIntervalSinceReferenceDate: 123.25)
+        try ledger.saveEntry(TimeEntry(start: start, end: start.addingTimeInterval(45), note: "复盘", categoryID: ledger.categories[0].id))
+        let expected = ledger
+        let encoded = String(decoding: try JSONEncoder().encode(expected), as: UTF8.self)
+        try ledger.startTimer(at: start.addingTimeInterval(100))
+        StubURLProtocol.set { request in
+            XCTAssertEqual(request.url?.absoluteString, "https://agent.example.com/v1/ledger")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer session")
+            if request.httpMethod == "GET" {
+                return (200, Data(#"{"schema_version":1,"account_id":"user_alice","revision":8,"ledger":\#(encoded)}"#.utf8))
+            }
+            XCTAssertEqual(request.httpMethod, "PUT")
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: requestBodyData(request)) as? [String: Any])
+            XCTAssertEqual(Set(body.keys), ["schema_version", "expected_account_id", "base_revision", "ledger"])
+            XCTAssertEqual(body["schema_version"] as? Int, 1)
+            XCTAssertEqual(body["expected_account_id"] as? String, "user_alice")
+            XCTAssertEqual(body["base_revision"] as? Int, 7)
+            let payload = try XCTUnwrap(body["ledger"] as? [String: Any])
+            XCTAssertNil(payload["activeTimerStart"])
+            XCTAssertEqual(try JSONDecoder().decode(TimeLedger.self, from: JSONSerialization.data(withJSONObject: payload)), expected)
+            return (200, Data(#"{"schema_version":1,"account_id":"user_alice","revision":8}"#.utf8))
+        }
+        let revision = try await client.uploadLedger(ledger, accountID: "user_alice", baseRevision: 7)
+        XCTAssertEqual(revision, 8)
+        XCTAssertNotNil(ledger.activeTimerStart)
+        let fetched = try await client.fetchLedger()
+        XCTAssertEqual(fetched, RemoteLedger(accountID: "user_alice", revision: 8, ledger: expected))
+    }
+
+    func testFetchLedgerDistinguishesEmptySpaceFromInvalidState() async throws {
+        let client = AgentClient(session: stubSession(), baseURL: URL(string: "https://agent.example.com")!, accessToken: "paired")
+        StubURLProtocol.set { _ in (200, Data(#"{"schema_version":1,"account_id":"remote","revision":0,"ledger":null}"#.utf8)) }
+        let empty = try await client.fetchLedger()
+        XCTAssertEqual(empty, RemoteLedger(accountID: "remote", revision: 0, ledger: nil))
+        var active = TimeLedger()
+        try active.startTimer(at: Date())
+        let encoded = String(decoding: try JSONEncoder().encode(active), as: UTF8.self)
+        for response in [
+            #"{"schema_version":1,"account_id":"remote","revision":0}"#,
+            #"{"schema_version":1,"account_id":"remote","revision":1,"ledger":null}"#,
+            #"{"schema_version":1,"account_id":"../remote","revision":0,"ledger":null}"#,
+            #"{"schema_version":2,"account_id":"remote","revision":0,"ledger":null}"#,
+            #"{"schema_version":1,"account_id":"remote","revision":2,"ledger":\#(encoded)}"#,
+            #"{"schema_version":1,"account_id":"remote","revision":2,"ledger":{"schemaVersion":1,"categories":[],"entries":[]}}"#
+        ] {
+            StubURLProtocol.set { _ in (200, Data(response.utf8)) }
+            do {
+                _ = try await client.fetchLedger()
+                XCTFail("Accepted malformed ledger")
+            } catch let error as AgentClientError { XCTAssertEqual(error, .invalidResponse) }
+        }
+    }
+
+    func testUploadRequiresMatchingReceiptAndPreservesRevisionConflict() async throws {
+        let client = AgentClient(session: stubSession(), baseURL: URL(string: "https://agent.example.com")!, accessToken: "paired")
+        for (status, response) in [
+            (200, #"{"schema_version":1,"account_id":"user_bob","revision":1}"#),
+            (200, #"{"schema_version":1,"account_id":"remote","revision":2}"#),
+            (409, #"{"schema_version":1,"error":{"code":"ledger_conflict","message":"账本已更新","retryable":false}}"#)
+        ] {
+            StubURLProtocol.set { _ in (status, Data(response.utf8)) }
+            do {
+                _ = try await client.uploadLedger(TimeLedger(), accountID: "remote", baseRevision: 0)
+                XCTFail("Accepted stale write")
+            } catch let error as AgentClientError {
+                XCTAssertEqual(error, status == 409 ? .server(code: "ledger_conflict", message: "账本已更新", retryable: false, runID: nil) : .invalidResponse)
+            }
+        }
+    }
+
     func snapshot() throws -> AnalysisSnapshot {
         try AnalysisSnapshotBuilder.build(ledger: TimeLedger(), period: 7)
     }

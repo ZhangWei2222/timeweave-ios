@@ -19,6 +19,25 @@ final class LocalAnalysisUITests: XCTestCase {
     }
 
     @MainActor
+    func testAccountFormAndRegistrationEntry() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments.append("--reset-ledger-for-ui-testing")
+        app.launch()
+        app.tabBars.buttons["账号"].tap()
+        let submit = app.buttons["submitAccount"]
+        XCTAssertTrue(submit.waitForExistence(timeout: 5))
+        XCTAssertFalse(submit.isEnabled)
+        XCTAssertTrue(app.textFields["accountUsername"].exists)
+        XCTAssertTrue(app.secureTextFields["accountPassword"].exists)
+        app.buttons["注册"].tap()
+        XCTAssertEqual(submit.label, "注册并登录")
+        app.buttons["服务设置与扫码配对"].tap()
+        XCTAssertTrue(app.buttons["scanRemotePairingCode"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.textFields["localServiceAddress"].exists)
+    }
+
+    @MainActor
     func testDraggingStartMinutesLeavesEndTimeUnchanged() throws {
         let app = openTimerEditor()
         let start = app.datePickers["startTimePicker"].pickerWheels
@@ -180,7 +199,7 @@ final class LocalAnalysisUITests: XCTestCase {
         app.launch()
         app.tabBars.buttons["统计"].tap()
         app.buttons["AI 分析近 7 天"].tap()
-        XCTAssertTrue(app.otherElements["analysisTimeline"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.scrollViews["analysisTimeline"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.staticTexts["暂时无法分析"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["重试"].exists)
     }
@@ -192,10 +211,10 @@ final class LocalAnalysisUITests: XCTestCase {
         app.launch()
         app.tabBars.buttons["统计"].tap()
         app.buttons["AI 分析近 7 天"].tap()
-        XCTAssertTrue(app.otherElements["analysisTimeline"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.scrollViews["analysisTimeline"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.textFields["analysisComposer"].exists)
         XCTAssertTrue(app.buttons["sendAnalysisMessage"].exists)
-        XCTAssertTrue(app.buttons["newAnalysisConversation"].exists)
+        XCTAssertTrue(app.buttons["newAnalysisConversation"].waitForExistence(timeout: 10))
         XCTAssertTrue(app.buttons["analysisMemories"].exists)
         app.buttons["sendAnalysisMessage"].tap()
         XCTAssertTrue(app.otherElements["assistantMessage"].waitForExistence(timeout: 40), app.debugDescription)

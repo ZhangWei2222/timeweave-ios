@@ -103,12 +103,19 @@ struct KeychainAnalysisTokens: AnalysisTokenStoring {
 final class AnalysisServiceSettings: ObservableObject {
     @Published private(set) var remoteAddress = "https://api.super-vivian.top"
     @Published private(set) var revision = 0
+    @Published private(set) var accountID: String?
+    var username: String? {
+        guard let accountID, accountID != "remote" else { return nil }
+        return String(accountID.dropFirst("user_".count))
+    }
+    private var changingSession = false
     private let defaults: UserDefaults
     private let tokens: any AnalysisTokenStoring
     private let preferencesKey = "analysis.service.v1"
 
     private struct Preferences: Codable {
         let remoteAddress: String
+        let accountID: String?
     }
 
     init(defaults: UserDefaults = .standard, tokens: any AnalysisTokenStoring = KeychainAnalysisTokens()) {
@@ -119,29 +126,114 @@ final class AnalysisServiceSettings: ObservableObject {
            let remote = try? AnalysisEndpoint(address: saved.remoteAddress) {
             // Old preferences also included a local server and selected environment. Ignore both.
             remoteAddress = remote.origin
+            if let id = saved.accountID, AccountSession.validAccountID(id) { accountID = id }
         }
+    }
+
+    // Pairing credentials keep their original key. User sessions must never fall
+    // back to the paired device, even after a reinstall or an expired login.
+    private func sessionKey(for accountID: String) -> String {
+        remoteAddress + "#" + accountID
+    }
+
+    private func requireIdle() throws {
+        guard !changingSession else { throw AgentClientError.configuration("正在处理账号请求，请稍后再试。") }
+    }
+
+    private func requireDeviceMode() throws {
+        try requireIdle()
+        guard username == nil else { throw AgentClientError.configuration("请先退出当前账号。") }
+    }
+
+    private func commit(origin: String, accountID: String?, updateTokens: () throws -> Void = {}) throws {
+        let data = try JSONEncoder().encode(Preferences(remoteAddress: origin, accountID: accountID))
+        try updateTokens()
+        defaults.set(data, forKey: preferencesKey)
+        if remoteAddress != origin { remoteAddress = origin }
+        if self.accountID != accountID { self.accountID = accountID }
+        revision += 1
     }
 
     func save(remoteAddress: String, token: String?) throws {
-        let remote = try AnalysisEndpoint(address: remoteAddress)
-        let data = try JSONEncoder().encode(Preferences(remoteAddress: remote.origin))
-        if let token {
-            try Self.validateToken(token)
-            try tokens.write(token, origin: remote.origin)
-        } else {
-            try Self.validateToken(requiredToken(origin: remote.origin))
+        try requireDeviceMode()
+        try saveDeviceCredential(endpoint: AnalysisEndpoint(address: remoteAddress), token: token)
+    }
+
+    private func saveDeviceCredential(endpoint: AnalysisEndpoint, token: String?) throws {
+        let retainAccount = endpoint.origin == remoteAddress && token == nil
+        try commit(origin: endpoint.origin, accountID: retainAccount ? accountID : nil) {
+            if let token {
+                try Self.validateToken(token)
+                try tokens.write(token, origin: endpoint.origin)
+            } else {
+                _ = try requiredToken(origin: endpoint.origin)
+            }
         }
-        defaults.set(data, forKey: preferencesKey)
-        self.remoteAddress = remote.origin
-        revision += 1
     }
 
     func removeRemoteToken() throws {
-        try tokens.delete(origin: remoteAddress)
-        revision += 1
+        try requireDeviceMode()
+        try commit(origin: remoteAddress, accountID: nil) {
+            try tokens.delete(origin: remoteAddress)
+        }
+    }
+
+    func usePairedAccount(session: URLSession = AgentClient.analysisSession) async throws {
+        try requireDeviceMode()
+        changingSession = true
+        defer { changingSession = false }
+        let remote = try await makeClient(session: session).fetchLedger()
+        try Task.checkCancellation()
+        guard remote.accountID == "remote" else {
+            throw AgentClientError.configuration("当前凭证不属于原配对账号，请重新配对。")
+        }
+        try commit(origin: remoteAddress, accountID: remote.accountID)
+    }
+
+    func signIn(username: String, password: String, register: Bool, session: URLSession = AgentClient.analysisSession) async throws {
+        try requireIdle()
+        if let current = self.username, register || current != username.lowercased() {
+            throw AgentClientError.configuration("请先退出当前账号。")
+        }
+        changingSession = true
+        defer { changingSession = false }
+        let endpoint = try AnalysisEndpoint(address: remoteAddress)
+        let token = register ? try requiredToken(origin: endpoint.origin) : nil
+        let client = AgentClient(session: session, baseURL: endpoint.url, accessToken: token)
+        let result = try await client.signIn(username: username, password: password, register: register)
+        try Task.checkCancellation()
+        try commit(origin: endpoint.origin, accountID: result.accountID) {
+            try tokens.write(result.accessToken, origin: sessionKey(for: result.accountID))
+        }
+    }
+
+    func signOut(session: URLSession = AgentClient.analysisSession) async throws {
+        try requireIdle()
+        guard let accountID else { return }
+        changingSession = true
+        defer { changingSession = false }
+        if accountID != "remote", let token = try tokens.read(origin: sessionKey(for: accountID)) {
+            let endpoint = try AnalysisEndpoint(address: remoteAddress)
+            try Self.validateToken(token)
+            try await AgentClient(session: session, baseURL: endpoint.url, accessToken: token).signOut()
+        }
+        try clearSession(accountID)
+    }
+
+    func signOutLocally() throws {
+        try requireIdle()
+        guard let accountID else { return }
+        try clearSession(accountID)
+    }
+
+    private func clearSession(_ accountID: String) throws {
+        try commit(origin: remoteAddress, accountID: nil) {
+            if accountID != "remote" { try tokens.delete(origin: sessionKey(for: accountID)) }
+        }
     }
 
     func pairRemote(qrPayload: String, address: String, session: URLSession = AgentClient.analysisSession) async throws {
+        try requireDeviceMode()
         let endpoint = try AnalysisEndpoint(address: address)
         let prefix = "timeweave-pair="
         guard var payload = URLComponents(string: qrPayload), let fragment = payload.fragment,
@@ -162,27 +254,27 @@ final class AnalysisServiceSettings: ObservableObject {
               qrEndpoint.origin == endpoint.origin else {
             throw AgentClientError.configuration("二维码与当前远端地址不匹配。")
         }
-        let expectedRevision = revision
+        changingSession = true
+        defer { changingSession = false }
         let client = AgentClient(session: session, baseURL: endpoint.url)
         let token = try await client.redeemDevicePairing(code: code)
         try Task.checkCancellation()
-        guard revision == expectedRevision else {
-            throw AgentClientError.configuration("服务设置已变化，请重新生成配对二维码。")
-        }
-        try save(remoteAddress: endpoint.origin, token: token)
+        try saveDeviceCredential(endpoint: endpoint, token: token)
     }
 
     func makeClient(session: URLSession? = nil) throws -> AgentClient {
         let endpoint = try AnalysisEndpoint(address: remoteAddress)
-        let token = try requiredToken(origin: endpoint.origin)
-        try Self.validateToken(token)
+        let key = if let accountID, accountID != "remote" { sessionKey(for: accountID) } else { endpoint.origin }
+        let token = try requiredToken(origin: key)
         return AgentClient(session: session ?? AgentClient.analysisSession, baseURL: endpoint.url, accessToken: token)
     }
 
     private func requiredToken(origin: String) throws -> String {
         guard let token = try tokens.read(origin: origin) else {
-            throw AgentClientError.configuration("请打开右上角的服务设置，扫码配对或填写远端访问令牌。")
+            if username != nil { throw AgentClientError.configuration("账号登录凭证已失效，请重新登录。") }
+            throw AgentClientError.configuration("请先登录账号，或在服务设置中扫码配对、填写远端访问令牌。")
         }
+        try Self.validateToken(token)
         return token
     }
     private static func validateToken(_ token: String) throws {

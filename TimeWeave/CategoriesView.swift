@@ -40,9 +40,13 @@ struct CategoriesView: View {
             }
             Section { Button { draft = CategoryDraft(category: nil) } label: { Label("新增分类", systemImage: "plus") } }
             Section {
-                Label("数据仅保存在这台设备", systemImage: "iphone")
-                Text("关闭或重启 App 后记录仍会保留。卸载 App 会删除本地数据，当前暂不支持云同步。")
-                    .font(.footnote).foregroundStyle(.secondary)
+                if store.scope == nil {
+                    Label("登录后可同步分类和记录", systemImage: "icloud")
+                    Text("在「账号」中登录，再将本机账本导入空白账号。").font(.footnote).foregroundStyle(.secondary)
+                } else {
+                    Label(store.syncStatus, systemImage: "icloud")
+                    Text("删除和迁移也会同步。可在「账号」中查看进度。").font(.footnote).foregroundStyle(.secondary)
+                }
             }
         }
         .navigationTitle("我的分类")
@@ -90,6 +94,7 @@ private struct DeleteCategoryButton: View {
 
     private func delete(replacement: UUID?) {
         do {
+            try store.requireUnchanged(category)
             try store.deleteCategory(category.id, replacement: replacement)
             onDelete()
         } catch { self.error = error.localizedDescription }
@@ -148,7 +153,11 @@ struct CategoryEditor: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) { Button("保存") {
-                    do { try store.save(TimeCategory(id: existing?.id ?? UUID(), name: name, color: color)); dismiss() }
+                    do {
+                        try store.requireUnchanged(existing)
+                        try store.save(TimeCategory(id: existing?.id ?? UUID(), name: name, color: color))
+                        dismiss()
+                    }
                     catch { self.error = error.localizedDescription }
                 }.fontWeight(.semibold).accessibilityIdentifier("saveCategory") }
             }

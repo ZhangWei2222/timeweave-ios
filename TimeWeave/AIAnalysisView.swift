@@ -5,19 +5,18 @@ import VisionKit
 @MainActor
 struct AIAnalysisView: View {
     @StateObject private var model: AIChatViewModel
-    @StateObject private var service: AnalysisServiceSettings
+    @ObservedObject private var service: AnalysisServiceSettings
     @State private var showingServiceSettings = false
     @State private var showingMemories = false
     @State private var confirmingConversationDeletion = false
     let period: Int
 
-    init(period: Int, store: TimeStore) {
+    init(period: Int, store: TimeStore, service: AnalysisServiceSettings) {
         self.period = period
-        let service = AnalysisServiceSettings()
-        _service = StateObject(wrappedValue: service)
+        self.service = service
         _model = StateObject(wrappedValue: AIChatViewModel(
             clientProvider: { try service.makeClient() },
-            serviceScope: { service.remoteAddress }
+            serviceScope: { service.remoteAddress + "#" + (service.accountID ?? "remote") }
         ) { try AnalysisSnapshotBuilder.build(ledger: store.ledger, period: period) })
     }
 
@@ -55,7 +54,18 @@ struct AIAnalysisView: View {
             }
         }
         .sheet(isPresented: $showingServiceSettings) {
-            AnalysisServiceSettingsView(service: service, didChange: model.serviceConfigurationChanged)
+            if service.username == nil {
+                AnalysisServiceSettingsView(service: service)
+            } else {
+                NavigationStack {
+                    AccountView()
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) {
+                                Button("完成") { showingServiceSettings = false }
+                            }
+                        }
+                }
+            }
         }
         .sheet(isPresented: $showingMemories) {
             MemoryManagementView(model: model)
@@ -67,6 +77,7 @@ struct AIAnalysisView: View {
             Text("对话记录会从当前分析服务删除；已经确认的长期记忆默认保留。")
         }
         .task { await model.load() }
+        .onChange(of: service.revision) { _ in model.serviceConfigurationChanged() }
         .onDisappear { model.cancelPolling() }
     }
 
@@ -193,7 +204,7 @@ struct AIAnalysisView: View {
                 .disabled(model.mode == .loading)
                 .accessibilityIdentifier("analysisComposer")
             HStack {
-                Text("只发送聚合统计，不发送记录明细或备注。")
+                Text("AI 只接收问题和汇总统计，不读取备注。")
                     .font(.caption2).foregroundStyle(.secondary)
                 Spacer()
                 Button(action: model.submit) {
@@ -319,10 +330,9 @@ private extension UserMemoryKind {
 }
 
 @MainActor
-private struct AnalysisServiceSettingsView: View {
+struct AnalysisServiceSettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var service: AnalysisServiceSettings
-    let didChange: () -> Void
     @State private var draft: AnalysisServiceDraft
     @State private var error: String?
     @State private var notice: String?
@@ -330,9 +340,8 @@ private struct AnalysisServiceSettingsView: View {
     @State private var showingPairingScanner = false
     @State private var pairingInProgress = false
 
-    init(service: AnalysisServiceSettings, didChange: @escaping () -> Void) {
+    init(service: AnalysisServiceSettings) {
         self.service = service
-        self.didChange = didChange
         _draft = State(initialValue: AnalysisServiceDraft(service: service))
     }
 
@@ -352,7 +361,7 @@ private struct AnalysisServiceSettingsView: View {
                         Button("删除已保存的远端令牌", role: .destructive) { confirmingDelete = true }
                     }
                 } header: { Text("远端服务") } footer: {
-                    Text("扫描此服务生成的一次性二维码。配对后凭证会保存在设备钥匙串，以后可以直接使用。旧版服务仍可手动填写访问令牌。")
+                    Text("已有用户名请从底部「账号」登录。首次注册请先扫码配对。配对凭证仅保存在本机钥匙串。")
                 }
                 if pairingInProgress { ProgressView("正在配对…") }
                 if let error { Section { Text(error).foregroundStyle(.red).accessibilityIdentifier("serviceSettingsError") } }
@@ -372,7 +381,6 @@ private struct AnalysisServiceSettingsView: View {
                 Button("删除令牌", role: .destructive) {
                     do {
                         try service.removeRemoteToken()
-                        didChange()
                         draft.token = ""
                         error = nil
                         notice = "令牌已立即删除。再次使用该远端地址时需要重新填写。"
@@ -407,7 +415,6 @@ private struct AnalysisServiceSettingsView: View {
     private func save() {
         do {
             try draft.save(to: service)
-            didChange()
             draft.token = ""
             dismiss()
         } catch { self.error = error.localizedDescription }
@@ -439,7 +446,6 @@ private struct AnalysisServiceSettingsView: View {
             defer { pairingInProgress = false }
             do {
                 try await service.pairRemote(qrPayload: payload, address: address)
-                didChange()
                 draft.token = ""
                 dismiss()
             } catch {

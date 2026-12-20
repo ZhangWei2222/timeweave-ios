@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A40000000000000000000001 /* AccountView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A40000000000000000000002; };
 		A30000000000000000000001 /* AnalysisServiceSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30000000000000000000002; };
 		F20000000000000000000001 = {isa = PBXBuildFile; fileRef = F20000000000000000000002; };
 		V20000000000000000000001 = {isa = PBXBuildFile; fileRef = V20000000000000000000011; };
@@ -28,6 +29,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		A40000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountView.swift; sourceTree = "<group>"; };
 		A30000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Core/AnalysisServiceSettings.swift; sourceTree = "<group>"; };
 		F20000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UITests/LocalAnalysisUITests.swift; sourceTree = SOURCE_ROOT; };
 		F20000000000000000000003 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = TimeWeaveLocalAnalysisTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -43,7 +45,7 @@
 		B1B2C3D4E5F600000000000A = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/TimeLedger.swift"; sourceTree = "<group>"; };
 		B1B2C3D4E5F600000000000B = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/TimeStatistics.swift"; sourceTree = "<group>"; };
 		B1B2C3D4E5F600000000000C = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/LedgerFile.swift"; sourceTree = "<group>"; };
-		B1B2C3D4E5F600000000000D = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "TimeStore.swift"; sourceTree = "<group>"; };
+		B1B2C3D4E5F600000000000D = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/TimeStore.swift"; sourceTree = "<group>"; };
 		B1B2C3D4E5F600000000000E = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DesignSystem.swift"; sourceTree = "<group>"; };
 		B1B2C3D4E5F600000000000F = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DayView.swift"; sourceTree = "<group>"; };
 		B1B2C3D4E5F6000000000010 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "EntryEditor.swift"; sourceTree = "<group>"; };
@@ -75,6 +77,7 @@
 		C1B2C3D4E5F6000000000002 /* TimeWeave */ = {
 			isa = PBXGroup;
 			children = (
+				A40000000000000000000002,
 				A30000000000000000000002,
 				V20000000000000000000011,
 				V20000000000000000000012,
@@ -188,6 +191,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A40000000000000000000001,
 				A30000000000000000000001,
 				V20000000000000000000001,
 				V20000000000000000000002,

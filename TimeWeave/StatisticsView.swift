@@ -27,6 +27,7 @@ struct DailyTrendChart: View {
 }
 
 struct StatisticsView: View {
+    @EnvironmentObject private var service: AnalysisServiceSettings
     @EnvironmentObject private var store: TimeStore
     @State private var period = 7
     var body: some View {
@@ -37,7 +38,7 @@ struct StatisticsView: View {
             ScrollView {
                 VStack(spacing: 20) {
                     Picker("统计范围", selection: $period) { Text("近 7 天").tag(7); Text("近 30 天").tag(30) }.pickerStyle(.segmented)
-                    NavigationLink { AIAnalysisView(period: period, store: store) } label: {
+                    NavigationLink { AIAnalysisView(period: period, store: store, service: service) } label: {
                         Label("AI 分析近 \(period) 天", systemImage: "sparkles")
                             .frame(maxWidth: .infinity)
                     }.buttonStyle(.borderedProminent)

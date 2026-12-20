@@ -79,6 +79,155 @@ final class AnalysisServiceSettingsTests: XCTestCase {
         }
     }
 
+    func testPairedAccountRequiresCredentialsAndDoesNotFollowServiceChanges() async throws {
+        let (defaults, name) = preferences()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let vault = MemoryAnalysisTokens()
+        let settings = AnalysisServiceSettings(defaults: defaults, tokens: vault)
+        do {
+            try await settings.usePairedAccount(session: accountSession())
+            XCTFail("Opened a paired account without a credential")
+        } catch AgentClientError.configuration {}
+        try settings.save(remoteAddress: settings.remoteAddress, token: token)
+        XCTAssertNil(settings.accountID)
+        try await settings.usePairedAccount(session: accountSession())
+        XCTAssertEqual(AnalysisServiceSettings(defaults: defaults, tokens: vault).accountID, "remote")
+        XCTAssertNil(settings.username)
+        try await settings.signOut(session: accountSession())
+        XCTAssertNil(settings.accountID)
+        XCTAssertEqual(try settings.makeClient().accessToken, token)
+
+        try await settings.usePairedAccount(session: accountSession())
+        try settings.save(remoteAddress: "https://new.example.com", token: token)
+        XCTAssertNil(settings.accountID)
+        try await settings.usePairedAccount(session: accountSession())
+        try settings.removeRemoteToken()
+        XCTAssertNil(settings.accountID)
+        XCTAssertThrowsError(try settings.makeClient())
+    }
+
+    func testUpdatedDeviceTokenRequiresVerificationBeforeOpeningPairedCache() async throws {
+        let (defaults, name) = preferences()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let vault = MemoryAnalysisTokens()
+        let settings = AnalysisServiceSettings(defaults: defaults, tokens: vault)
+        let session = accountSession()
+        try settings.save(remoteAddress: settings.remoteAddress, token: token)
+        try await settings.usePairedAccount(session: session)
+        try settings.save(remoteAddress: settings.remoteAddress, token: nil)
+        XCTAssertEqual(settings.accountID, "remote")
+        for other in [String(repeating: "x", count: 32), AccountProtocol.loginToken] {
+            try settings.save(remoteAddress: settings.remoteAddress, token: other)
+            XCTAssertNil(settings.accountID)
+            XCTAssertEqual(try settings.makeClient().accessToken, other)
+            let revision = settings.revision
+            do {
+                try await settings.usePairedAccount(session: session)
+                XCTFail("Opened the paired cache with an unrelated credential")
+            } catch AgentClientError.server("unauthorized", _, _, _) {
+                XCTAssertNotEqual(other, AccountProtocol.loginToken)
+            } catch AgentClientError.configuration {
+                XCTAssertEqual(other, AccountProtocol.loginToken)
+            }
+            XCTAssertEqual(settings.revision, revision)
+            XCTAssertNil(AnalysisServiceSettings(defaults: defaults, tokens: vault).accountID)
+        }
+    }
+
+    func testRegistrationKeepsPairedTokenAndUsesOnlyUserSessionUntilLogout() async throws {
+        let (defaults, name) = preferences()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let vault = MemoryAnalysisTokens()
+        let settings = AnalysisServiceSettings(defaults: defaults, tokens: vault)
+        let session = accountSession()
+        let password = " test password "
+        try settings.save(remoteAddress: settings.remoteAddress, token: token)
+        try await settings.usePairedAccount(session: accountSession())
+        let revision = settings.revision
+        try await settings.signIn(username: "Alice", password: password, register: true, session: session)
+        XCTAssertEqual(settings.revision, revision + 1)
+        XCTAssertEqual(settings.accountID, "user_alice")
+        XCTAssertEqual(settings.username, "alice")
+        XCTAssertEqual(vault.values[settings.remoteAddress], token)
+        let sessionToken = try XCTUnwrap(settings.makeClient().accessToken)
+        XCTAssertEqual(sessionToken, AccountProtocol.registeredToken)
+        let saved = String(decoding: try XCTUnwrap(defaults.data(forKey: "analysis.service.v1")), as: UTF8.self)
+        for secret in [token, password, sessionToken] { XCTAssertFalse(saved.contains(secret)) }
+
+        let restored = AnalysisServiceSettings(defaults: defaults, tokens: vault)
+        XCTAssertEqual(restored.accountID, settings.accountID)
+        XCTAssertEqual(try restored.makeClient().accessToken, sessionToken)
+        XCTAssertThrowsError(try restored.save(remoteAddress: "https://other.example.com", token: token))
+        XCTAssertThrowsError(try restored.removeRemoteToken())
+        do {
+            try await restored.usePairedAccount(session: session)
+            XCTFail("Opened the paired account without signing out")
+        } catch AgentClientError.configuration {}
+        do {
+            try await restored.signIn(username: "bob", password: password, register: false, session: session)
+            XCTFail("Changed users without signing out")
+        } catch AgentClientError.configuration {}
+        try await restored.signOut(session: session)
+        XCTAssertNil(restored.accountID)
+        XCTAssertEqual(vault.values, [settings.remoteAddress: token])
+        XCTAssertNil(AnalysisServiceSettings(defaults: defaults, tokens: vault).accountID)
+    }
+
+    func testMissingSessionNeverUsesDeviceTokenAndSameUserCanRenew() async throws {
+        let (defaults, name) = preferences()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let vault = MemoryAnalysisTokens()
+        let settings = AnalysisServiceSettings(defaults: defaults, tokens: vault)
+        let session = accountSession()
+        try await settings.signIn(username: "alice", password: "test-password", register: false, session: session)
+        XCTAssertEqual(try settings.makeClient().accessToken, AccountProtocol.loginToken)
+        vault.values = [settings.remoteAddress: token]
+        let restored = AnalysisServiceSettings(defaults: defaults, tokens: vault)
+        XCTAssertEqual(restored.accountID, "user_alice")
+        XCTAssertThrowsError(try restored.makeClient())
+        try await restored.signIn(username: "ALICE", password: "test-password", register: false, session: session)
+        XCTAssertEqual(try restored.makeClient().accessToken, AccountProtocol.loginToken)
+        try await restored.signOut(session: session) // server reports an expired session
+        XCTAssertNil(restored.accountID)
+        XCTAssertEqual(vault.values, [settings.remoteAddress: token])
+    }
+
+    func testSignInAndLogoutFailuresDoNotCommitPartialIdentityChanges() async throws {
+        let (defaults, name) = preferences()
+        defer { defaults.removePersistentDomain(forName: name) }
+        let vault = MemoryAnalysisTokens()
+        let settings = AnalysisServiceSettings(defaults: defaults, tokens: vault)
+        let session = accountSession()
+        vault.fail = true
+        do {
+            try await settings.signIn(username: "alice", password: "test-password", register: false, session: session)
+            XCTFail("Ignored Keychain failure")
+        } catch AgentClientError.configuration {}
+        XCTAssertNil(settings.accountID)
+        XCTAssertEqual(settings.revision, 0)
+        vault.fail = false
+        try settings.save(remoteAddress: settings.remoteAddress, token: token)
+        try await settings.signIn(username: "alice", password: "test-password", register: false, session: session)
+        let revision = settings.revision
+        do {
+            try await settings.signOut(session: accountSession(offline: true))
+            XCTFail("Ignored revocation failure")
+        } catch AgentClientError.transport {}
+        XCTAssertEqual(settings.revision, revision)
+        XCTAssertEqual(try settings.makeClient().accessToken, AccountProtocol.loginToken)
+        try settings.signOutLocally()
+        XCTAssertEqual(settings.revision, revision + 1)
+        XCTAssertNil(settings.accountID)
+        XCTAssertEqual(vault.values, [settings.remoteAddress: token])
+        XCTAssertNil(AnalysisServiceSettings(defaults: defaults, tokens: vault).accountID)
+    }
+
+    private func accountSession(offline: Bool = false) -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [offline ? OfflineAccountProtocol.self : AccountProtocol.self]
+        return URLSession(configuration: config)
+    }
+
     private func preferences() -> (UserDefaults, String) {
         let name = "TimeWeave.AnalysisTests.\(UUID().uuidString)"
         return (UserDefaults(suiteName: name)!, name)
@@ -92,4 +241,67 @@ final class MemoryAnalysisTokens: AnalysisTokenStoring {
     func read(origin: String) throws -> String? { if fail { throw AgentClientError.configuration("钥匙串不可用") }; return values[origin] }
     func write(_ token: String, origin: String) throws { if fail { throw AgentClientError.configuration("钥匙串不可用") }; values[origin] = token }
     func delete(origin: String) throws { if fail { throw AgentClientError.configuration("钥匙串不可用") }; values[origin] = nil }
+}
+
+private final class AccountProtocol: URLProtocol, @unchecked Sendable {
+    static let registeredToken = String(repeating: "A", count: 43)
+    static let loginToken = String(repeating: "B", count: 43)
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let auth = request.value(forHTTPHeaderField: "Authorization")
+        let status: Int
+        let token: String
+        switch request.url?.path {
+        case "/v1/ledger":
+            XCTAssertEqual(request.httpMethod, "GET")
+            let data: String
+            if auth == "Bearer " + String(repeating: "a", count: 64) {
+                status = 200
+                data = #"{"schema_version":1,"account_id":"remote","revision":0,"ledger":null}"#
+            } else if auth == "Bearer " + Self.loginToken {
+                status = 200
+                data = #"{"schema_version":1,"account_id":"user_alice","revision":0,"ledger":null}"#
+            } else {
+                status = 401
+                data = #"{"schema_version":1,"error":{"code":"unauthorized","message":"凭证无效","retryable":false}}"#
+            }
+            reply(status: status, data: data)
+            return
+        case "/v1/accounts/register":
+            XCTAssertEqual(auth, "Bearer " + String(repeating: "a", count: 64))
+            status = 201
+            token = Self.registeredToken
+        case "/v1/accounts/login":
+            XCTAssertNil(auth)
+            status = 200
+            token = Self.loginToken
+        case "/v1/accounts/logout":
+            XCTAssertTrue([Self.registeredToken, Self.loginToken].contains { auth == "Bearer " + $0 })
+            status = auth == "Bearer " + Self.loginToken ? 401 : 204
+            token = ""
+        default:
+            XCTFail("Unexpected request")
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let data = token.isEmpty ? "" : #"{"schema_version":1,"account_id":"user_alice","username":"alice","access_token":"\#(token)"}"#
+        reply(status: status, data: data)
+    }
+
+    private func reply(status: Int, data: String) {
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if !data.isEmpty { client?.urlProtocol(self, didLoad: Data(data.utf8)) }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+private final class OfflineAccountProtocol: URLProtocol, @unchecked Sendable {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() { client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet)) }
+    override func stopLoading() {}
 }

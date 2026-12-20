@@ -123,7 +123,11 @@ struct EntryEditor: View {
             .confirmationDialog("删除后，这段时间将从所有统计中移除。", isPresented: $confirmDelete, titleVisibility: .visible) {
                 Button("删除记录", role: .destructive) {
                     guard let existing else { return }
-                    do { try store.deleteEntry(existing.id); close() }
+                    do {
+                        try store.requireUnchanged(existing)
+                        try store.deleteEntry(existing.id)
+                        close()
+                    }
                     catch { self.error = error.localizedDescription }
                 }
                 Button("取消", role: .cancel) { }
@@ -338,7 +342,11 @@ struct EntryEditor: View {
     private func save() {
         guard let categoryID else { error = "请先选择分类。"; return }
         let entry = TimeEntry(id: existing?.id ?? UUID(), start: start, end: end, note: note, categoryID: categoryID)
-        do { try store.save(entry); close() }
+        do {
+            try store.requireUnchanged(existing)
+            try store.save(entry)
+            close()
+        }
         catch { self.error = error.localizedDescription }
     }
 }

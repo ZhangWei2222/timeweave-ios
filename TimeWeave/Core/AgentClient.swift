@@ -1,5 +1,63 @@
 import Foundation
 
+struct AccountSession: Codable, Equatable, Sendable {
+    let accountID: String
+    let username: String
+    let accessToken: String
+
+    enum CodingKeys: String, CodingKey {
+        case accountID = "account_id", username, accessToken = "access_token"
+    }
+
+    var isValid: Bool {
+        Self.validUsername(username) && username == username.lowercased() && accountID == "user_" + username &&
+            accessToken.utf8.count == 43 && accessToken.allSatisfy(Self.isIdentifierCharacter)
+    }
+
+    fileprivate static func validUsername(_ name: String) -> Bool {
+        (3...32).contains(name.utf8.count) && name.allSatisfy(isIdentifierCharacter)
+    }
+
+    static func validAccountID(_ id: String) -> Bool {
+        if id == "remote" { return true } // Existing paired devices keep their original account.
+        guard id.hasPrefix("user_"), id == id.lowercased() else { return false }
+        return validUsername(String(id.dropFirst("user_".count)))
+    }
+
+    private static func isIdentifierCharacter(_ c: Character) -> Bool {
+        c.isASCII && (c.isLetter || c.isNumber || c == "_" || c == "-")
+    }
+}
+
+struct RemoteLedger: Sendable, Equatable {
+    let accountID: String
+    let revision: Int
+    let ledger: TimeLedger?
+}
+
+extension RemoteLedger: Decodable {
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version", accountID = "account_id", revision, ledger
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        accountID = try values.decode(String.self, forKey: .accountID)
+        revision = try values.decode(Int.self, forKey: .revision)
+        // The server explicitly sends null for an empty account. A missing field is a protocol error.
+        ledger = try values.decode(TimeLedger?.self, forKey: .ledger)
+        guard try values.decode(Int.self, forKey: .schemaVersion) == 1,
+              AccountSession.validAccountID(accountID), revision >= 0, (revision == 0) == (ledger == nil),
+              ledger?.activeTimerStart == nil else { throw AgentClientError.invalidResponse }
+        try ledger?.validate()
+    }
+}
+
+protocol LedgerServing: Sendable {
+    func fetchLedger() async throws -> RemoteLedger
+    func uploadLedger(_ ledger: TimeLedger, accountID: String, baseRevision: Int) async throws -> Int
+}
+
 struct AnalysisResponse: Codable, Equatable, Sendable {
     let schemaVersion: Int
     let runID: String
@@ -216,9 +274,9 @@ enum AgentClientError: LocalizedError, Equatable, Sendable {
     var errorDescription: String? {
         switch self {
         case .configuration(let message): return message
-        case .transport(.timedOut): return "分析超时，请重试。"
-        case .transport: return "未连接到当前分析服务，请检查页面显示的地址、网络及服务状态。"
-        case .invalidResponse: return "分析服务返回了无法识别的结果，请检查服务版本后重试。"
+        case .transport(.timedOut): return "远端请求超时，请重试。"
+        case .transport: return "未连接到远端服务，请检查服务地址、网络及服务状态。"
+        case .invalidResponse: return "远端服务返回的数据无效，请检查服务版本后重试。"
         case .server(_, let message, _, _): return message
         }
     }
@@ -503,8 +561,8 @@ struct AgentClient: AgentAnalyzing, AgentConversing {
         return value
     }
 
-    private func requestEmpty(url: URL, method: String, expectedStatus: Set<Int>) async throws {
-        let (data, response) = try await perform(url: url, method: method, body: nil)
+    private func requestEmpty(url: URL, method: String, body: Data? = nil, expectedStatus: Set<Int>) async throws {
+        let (data, response) = try await perform(url: url, method: method, body: body)
         guard expectedStatus.contains(response.statusCode) else { throw try decodeServerError(data: data) }
     }
 
@@ -543,6 +601,84 @@ struct AgentClient: AgentAnalyzing, AgentConversing {
         guard let failure = try? JSONDecoder().decode(Failure.self, from: data), failure.schemaVersion == 1,
               !failure.error.message.isEmpty else { return .invalidResponse }
         return .server(code: failure.error.code, message: failure.error.message, retryable: failure.error.retryable, runID: failure.runID)
+    }
+}
+
+extension AgentClient: LedgerServing {
+    func signIn(username: String, password: String, register: Bool) async throws -> AccountSession {
+        struct Request: Encodable {
+            let schema_version = 1
+            let username: String
+            let password: String
+        }
+        struct Response: Decodable {
+            let schema_version: Int
+            let account_id: String
+            let username: String
+            let access_token: String
+        }
+        try requireRemoteService(authenticated: register)
+        guard AccountSession.validUsername(username), (10...128).contains(password.unicodeScalars.count) else {
+            throw AgentClientError.configuration("用户名需为 3–32 位英文字母、数字、下划线或短横线，密码需为 10–128 个字符。")
+        }
+        // Login never transmits the previous account or device credential.
+        let client = register ? self : AgentClient(session: session, baseURL: baseURL)
+        let body = try JSONEncoder().encode(Request(username: username, password: password))
+        let response = try await client.requestJSON(path: ["v1", "accounts", register ? "register" : "login"],
+                                                    method: "POST", body: body, expectedStatus: [register ? 201 : 200], as: Response.self)
+        let account = AccountSession(accountID: response.account_id, username: response.username, accessToken: response.access_token)
+        guard response.schema_version == 1, account.username == username.lowercased(), account.isValid else {
+            throw AgentClientError.invalidResponse
+        }
+        return account
+    }
+
+    func signOut() async throws {
+        try requireRemoteService()
+        // Expired and already-revoked sessions are also signed out.
+        try await requestEmpty(url: endpoint(["v1", "accounts", "logout"]), method: "POST", body: Data("{}".utf8), expectedStatus: [204, 401])
+    }
+
+    func fetchLedger() async throws -> RemoteLedger {
+        try requireRemoteService()
+        return try await getJSON(path: ["v1", "ledger"], as: RemoteLedger.self)
+    }
+
+    func uploadLedger(_ ledger: TimeLedger, accountID: String, baseRevision: Int) async throws -> Int {
+        struct Request: Encodable {
+            let schema_version = 1
+            let expected_account_id: String
+            let base_revision: Int
+            let ledger: TimeLedger
+        }
+        struct Receipt: Decodable {
+            let schema_version: Int
+            let account_id: String
+            let revision: Int
+        }
+        try requireRemoteService()
+        guard AccountSession.validAccountID(accountID), (0..<Int.max).contains(baseRevision) else {
+            throw AgentClientError.configuration("账号或账本版本无效，已停止上传。")
+        }
+        var snapshot = ledger
+        snapshot.activeTimerStart = nil
+        try snapshot.validate()
+        let body = try JSONEncoder().encode(Request(expected_account_id: accountID, base_revision: baseRevision, ledger: snapshot))
+        guard body.count <= 3 * 1024 * 1024 else {
+            throw AgentClientError.configuration("账本超过远端 3 MiB 上传限制，记录仍保留在本机。")
+        }
+        let receipt = try await requestJSON(path: ["v1", "ledger"], method: "PUT", body: body, expectedStatus: [200], as: Receipt.self)
+        guard receipt.schema_version == 1, receipt.account_id == accountID, receipt.revision == baseRevision + 1 else {
+            throw AgentClientError.invalidResponse
+        }
+        return receipt.revision
+    }
+
+    private func requireRemoteService(authenticated: Bool = true) throws {
+        _ = try AnalysisEndpoint(address: baseURL.absoluteString)
+        if authenticated && (accessToken ?? "").isEmpty {
+            throw AgentClientError.configuration("请先登录账号或完成设备配对。")
+        }
     }
 }
 
