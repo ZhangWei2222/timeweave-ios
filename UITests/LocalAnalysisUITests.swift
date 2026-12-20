@@ -131,6 +131,42 @@ final class LocalAnalysisUITests: XCTestCase {
     }
 
     @MainActor
+    func testDeleteUnusedCategoriesAndKeepLastCategory() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments.append("--reset-ledger-for-ui-testing")
+        app.launch()
+        app.tabBars.buttons["分类"].tap()
+
+        for name in ["阅读", "睡觉", "其他"] {
+            let remove = app.buttons["删除分类，\(name)"]
+            XCTAssertTrue(remove.waitForExistence(timeout: 5))
+            remove.tap()
+            app.buttons["确认删除"].tap()
+            XCTAssertTrue(remove.waitForNonExistence(timeout: 5))
+        }
+        let last = app.buttons["删除分类，工作"]
+        XCTAssertTrue(last.exists)
+        XCTAssertFalse(last.isEnabled)
+    }
+
+    @MainActor
+    func testDeleteUsedCategoryFromEditorMigratesRecord() {
+        let app = openTimerEditor()
+        selectWorkCategory(in: app)
+        app.buttons["saveEntry"].tap()
+        XCTAssertTrue(app.buttons["timeEntry"].waitForExistence(timeout: 5))
+        app.tabBars.buttons["分类"].tap()
+        app.buttons["编辑分类，工作"].tap()
+        app.buttons["删除分类"].tap()
+        XCTAssertFalse(app.buttons["确认删除"].exists)
+        app.buttons["迁移到「阅读」并删除原分类"].tap()
+        XCTAssertTrue(app.textFields["categoryName"].waitForNonExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["编辑分类，工作"].exists)
+        XCTAssertEqual(app.buttons["编辑分类，阅读"].value as? String, "1 条记录")
+    }
+
+    @MainActor
     func testTimerStartStopOpensConfirmationAndSaves() throws {
         continueAfterFailure = false
         let app = XCUIApplication()

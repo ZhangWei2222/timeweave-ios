@@ -12,21 +12,32 @@ struct CategoriesView: View {
         List {
             Section {
                 ForEach(store.ledger.categories) { category in
-                    Button { draft = CategoryDraft(category: category) } label: {
-                        HStack(spacing: 14) {
-                            Image(systemName: "tag.fill").foregroundStyle(category.color.tint)
-                                .frame(width: 38, height: 38).background(category.color.tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(category.name).foregroundStyle(.primary)
-                                Text("\(store.ledger.entries.filter { $0.categoryID == category.id }.count) 条记录")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
-                        }.padding(.vertical, 4)
+                    let count = store.ledger.entries.filter { $0.categoryID == category.id }.count
+                    HStack {
+                        Button { draft = CategoryDraft(category: category) } label: {
+                            HStack(spacing: 14) {
+                                Image(systemName: "tag.fill").foregroundStyle(category.color.tint)
+                                    .frame(width: 38, height: 38).background(category.color.tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(category.name)
+                                    Text("\(count) 条记录").font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "pencil").foregroundStyle(.secondary)
+                            }.padding(.vertical, 4).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("编辑分类，\(category.name)")
+                        .accessibilityValue("\(count) 条记录")
+                        DeleteCategoryButton(category: category, recordCount: count, compact: true)
+                            .buttonStyle(.borderless)
                     }
                 }
-            } footer: { Text("每段时间只属于一个分类。修改名称与颜色会同步到历史记录；删除分类时可迁移记录。") }
+            } footer: {
+                Text(store.ledger.categories.count == 1
+                     ? "至少需要保留一个分类。"
+                     : "修改名称与颜色会同步到历史记录。删除有记录的分类时，请选择接收记录的新分类。")
+            }
             Section { Button { draft = CategoryDraft(category: nil) } label: { Label("新增分类", systemImage: "plus") } }
             Section {
                 Label("数据仅保存在这台设备", systemImage: "iphone")
@@ -39,24 +50,65 @@ struct CategoriesView: View {
     }
 }
 
+private struct DeleteCategoryButton: View {
+    @EnvironmentObject private var store: TimeStore
+    let category: TimeCategory
+    let recordCount: Int
+    var compact = false
+    var onDelete: () -> Void = {}
+    @State private var confirming = false
+    @State private var error: String?
+
+    var body: some View {
+        Button(role: .destructive) { confirming = true } label: {
+            if compact {
+                Image(systemName: "trash").frame(width: 44, height: 44).contentShape(Rectangle())
+                    .accessibilityLabel("删除分类，\(category.name)")
+            } else {
+                Text("删除分类")
+            }
+        }
+        .disabled(store.ledger.categories.count <= 1)
+        .confirmationDialog("删除「\(category.name)」？", isPresented: $confirming, titleVisibility: .visible) {
+            if recordCount == 0 {
+                Button("确认删除", role: .destructive) { delete(replacement: nil) }
+            } else {
+                ForEach(store.ledger.categories.filter { $0.id != category.id }) { target in
+                    Button("迁移到「\(target.name)」并删除原分类", role: .destructive) {
+                        delete(replacement: target.id)
+                    }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            if recordCount > 0 { Text("请选择新分类，保留全部 \(recordCount) 条历史记录。") }
+        }
+        .alert("无法删除分类", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("好", role: .cancel) {}
+        } message: { Text(error ?? "") }
+    }
+
+    private func delete(replacement: UUID?) {
+        do {
+            try store.deleteCategory(category.id, replacement: replacement)
+            onDelete()
+        } catch { self.error = error.localizedDescription }
+    }
+}
+
 struct CategoryEditor: View {
     @EnvironmentObject private var store: TimeStore
     @Environment(\.dismiss) private var dismiss
     let existing: TimeCategory?
     @State private var name: String
     @State private var color: CategoryColor
-    @State private var replacement: UUID?
     @State private var error: String?
-    @State private var confirmDelete = false
 
     init(category: TimeCategory?) {
         existing = category
         _name = State(initialValue: category?.name ?? "")
         _color = State(initialValue: category?.color ?? .teal)
     }
-    private var recordCount: Int { store.ledger.entries.filter { $0.categoryID == existing?.id }.count }
-    private var destinations: [TimeCategory] { store.ledger.categories.filter { $0.id != existing?.id } }
-
     var body: some View {
         NavigationStack {
             Form {
@@ -78,18 +130,16 @@ struct CategoryEditor: View {
                     }.padding(.vertical, 8)
                 }
                 if let error { Section { Text(error).foregroundStyle(.red).font(.subheadline) } }
-                if existing != nil {
+                if let existing {
+                    let count = store.ledger.entries.filter { $0.categoryID == existing.id }.count
                     Section {
-                        if recordCount > 0 && !destinations.isEmpty {
-                            Picker("将历史记录迁移到", selection: $replacement) {
-                                Text("请选择分类").tag(Optional<UUID>.none)
-                                ForEach(destinations) { Text($0.name).tag(Optional($0.id)) }
-                            }
-                        }
-                        Button("删除分类", role: .destructive) { confirmDelete = true }
-                            .disabled(store.ledger.categories.count <= 1 || (recordCount > 0 && replacement == nil))
+                        DeleteCategoryButton(category: existing, recordCount: count) { dismiss() }
                     } footer: {
-                        Text(store.ledger.categories.count <= 1 ? "至少需要保留一个分类。" : "此分类有 \(recordCount) 条记录。删除分类不会删除记录，请先选择迁移目标。")
+                        if store.ledger.categories.count <= 1 {
+                            Text("至少需要保留一个分类。")
+                        } else if count > 0 {
+                            Text("删除时将为 \(count) 条历史记录选择新分类。")
+                        }
                     }
                 }
             }
@@ -101,14 +151,6 @@ struct CategoryEditor: View {
                     do { try store.save(TimeCategory(id: existing?.id ?? UUID(), name: name, color: color)); dismiss() }
                     catch { self.error = error.localizedDescription }
                 }.fontWeight(.semibold).accessibilityIdentifier("saveCategory") }
-            }
-            .confirmationDialog("确认删除这个分类？历史记录会迁移到所选分类。", isPresented: $confirmDelete, titleVisibility: .visible) {
-                Button("删除分类", role: .destructive) {
-                    guard let existing else { return }
-                    do { try store.deleteCategory(existing.id, replacement: replacement); dismiss() }
-                    catch { self.error = error.localizedDescription }
-                }
-                Button("取消", role: .cancel) { }
             }
         }
     }
