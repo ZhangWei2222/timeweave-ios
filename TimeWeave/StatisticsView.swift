@@ -19,16 +19,13 @@ struct StatisticsView: View {
                             TrendCard(entries: store.ledger.entries, interval: interval, now: context.date)
                         }
                     }
-                    HStack {
-                        ForEach([7, 30], id: \.self) { days in
-                            NavigationLink {
-                                AIAnalysisView(period: days, store: store, service: service)
-                            } label: {
-                                Label("AI 分析近 \(days) 天", systemImage: "sparkles")
-                                    .font(.subheadline.weight(.medium))
-                                    .frame(maxWidth: .infinity, minHeight: 32)
-                            }
-                            .buttonStyle(.bordered)
+                    Card {
+                        Label("AI 时间分析", systemImage: "sparkles")
+                            .font(.headline)
+                            .accessibilityAddTraits(.isHeader)
+                        ViewThatFits(in: .horizontal) {
+                            HStack { analysisLinks }
+                            VStack { analysisLinks }
                         }
                     }
                 }
@@ -47,6 +44,20 @@ struct StatisticsView: View {
                 }
                 .accessibilityIdentifier("statisticsSearch")
             }
+        }
+    }
+
+    private var analysisLinks: some View {
+        ForEach(AnalysisPeriod.allCases, id: \.self) { option in
+            NavigationLink {
+                AIAnalysisView(period: option, store: store, service: service)
+            } label: {
+                Text(option.title)
+                    .font(.subheadline.weight(.medium))
+                    .frame(maxWidth: .infinity, minHeight: 32)
+            }
+            .buttonStyle(.bordered)
+            .accessibilityLabel("AI 分析\(option.title)")
         }
     }
 }

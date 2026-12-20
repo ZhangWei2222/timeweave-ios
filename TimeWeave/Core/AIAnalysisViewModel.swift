@@ -80,6 +80,7 @@ final class AIChatViewModel: ObservableObject {
     @Published var draft = "分析这段时间的分配，指出最值得先关注的一点。" {
         didSet { if draft != oldValue { draftRevision &+= 1 } }
     }
+    @Published var detailConfirmation: DetailConfirmation?
     @Published private(set) var mode: AIChatMode = .loading
     @Published private(set) var conversations: [ConversationSummary] = []
     @Published private(set) var currentConversation: Conversation?
@@ -93,10 +94,25 @@ final class AIChatViewModel: ObservableObject {
     @Published private var isSwitchingConversation = false
     @Published private(set) var error: AgentClientError?
 
-    private struct PendingSubmission {
+    fileprivate struct PendingSubmission {
         let question: String
         let messageID: String
     }
+
+    struct DetailConfirmation: Identifiable {
+        fileprivate let scope: String
+        fileprivate let generation: UUID
+        fileprivate let snapshot: AnalysisSnapshot
+        fileprivate let submission: PendingSubmission
+        fileprivate let draftRevision: UInt64?
+        var id: String { submission.messageID }
+        var destination: String { String(scope.prefix { $0 != "#" }) }
+        var entryCount: Int { snapshot.entries.count }
+    }
+
+    // Permission lasts only for identical data on this page and service/account.
+    private var approvedDetails: (scope: String, snapshot: AnalysisSnapshot)?
+    private var supportsDetails = false
 
     private let clientProvider: @MainActor () throws -> any AgentConversing & AgentAnalyzing
     private let serviceScope: @MainActor () -> String
@@ -133,8 +149,10 @@ final class AIChatViewModel: ObservableObject {
         currentConversation?.turns.filter { $0.status == .queued } ?? []
     }
 
-    var canSteer: Bool {
-        !isSwitchingConversation && currentConversation?.activeTurnID != nil
+    func canSteer(_ turn: ConversationTurn) -> Bool {
+        guard !isSwitchingConversation, let conversation = currentConversation,
+              let id = conversation.activeTurnID else { return false }
+        return conversation.turns.first { $0.id == id }?.periodDays == turn.periodDays
     }
 
     var blockedTurn: ConversationTurn? {
@@ -155,6 +173,7 @@ final class AIChatViewModel: ObservableObject {
             let capabilities = try await client.capabilities()
             guard generation == expectedGeneration, !Task.isCancelled else { return }
             guard capabilities.schemaVersion == 1 else { throw AgentClientError.invalidResponse }
+            supportsDetails = capabilities.analysisEntries == true
             guard capabilities.conversations else {
                 if currentConversation != nil { resetServiceState() }
                 mode = .single
@@ -196,10 +215,10 @@ final class AIChatViewModel: ObservableObject {
     }
 
     private func submit(_ submission: PendingSubmission, clearingDraftAt submittedDraftRevision: UInt64?) {
-        let conversationID = currentConversation?.id
-        let client: any AgentConversing & AgentAnalyzing
-        do { client = try clientProvider() }
-        catch { self.error = normalized(error); return }
+        guard supportsDetails else {
+            error = .configuration("当前服务暂不支持记录明细和备注，请升级 SelfWeave 服务后重新进入分析页。")
+            return
+        }
         let snapshot: AnalysisSnapshot
         do { snapshot = try snapshotBuilder() }
         catch {
@@ -207,6 +226,27 @@ final class AIChatViewModel: ObservableObject {
             return
         }
 
+        let scope = serviceScope()
+        if !snapshot.entries.isEmpty && (approvedDetails?.scope != scope || approvedDetails?.snapshot != snapshot) {
+            detailConfirmation = DetailConfirmation(scope: scope, generation: generation, snapshot: snapshot,
+                                                    submission: submission, draftRevision: submittedDraftRevision)
+            return
+        }
+        send(submission, snapshot: snapshot, clearingDraftAt: submittedDraftRevision)
+    }
+
+    func confirmDetails(_ confirmation: DetailConfirmation) {
+        guard confirmation.generation == generation, confirmation.scope == serviceScope(), readyToSubmit else { return }
+        detailConfirmation = nil
+        approvedDetails = (confirmation.scope, confirmation.snapshot)
+        send(confirmation.submission, snapshot: confirmation.snapshot, clearingDraftAt: confirmation.draftRevision)
+    }
+
+    private func send(_ submission: PendingSubmission, snapshot: AnalysisSnapshot, clearingDraftAt submittedDraftRevision: UInt64?) {
+        let conversationID = currentConversation?.id
+        let client: any AgentConversing & AgentAnalyzing
+        do { client = try clientProvider() }
+        catch { self.error = normalized(error); return }
         pendingSubmission = submission
         let expectedGeneration = generation
         isSubmitting = true
@@ -243,7 +283,7 @@ final class AIChatViewModel: ObservableObject {
     }
 
     func steer(_ turn: ConversationTurn) async {
-        guard canSteer, let conversation = currentConversation, let activeTurnID = conversation.activeTurnID,
+        guard canSteer(turn), let conversation = currentConversation, let activeTurnID = conversation.activeTurnID,
               queuedTurns.contains(where: { $0.id == turn.id }), steeringTurnIDs.insert(turn.id).inserted else { return }
         let expectedGeneration = generation
         defer { if generation == expectedGeneration { steeringTurnIDs.remove(turn.id) } }
@@ -284,6 +324,8 @@ final class AIChatViewModel: ObservableObject {
 
     func cancelPolling() {
         generation = UUID()
+        detailConfirmation = nil
+        approvedDetails = nil
         submissionTask?.cancel()
         finishSubmitting()
         observationTask?.cancel()

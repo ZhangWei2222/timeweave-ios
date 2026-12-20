@@ -119,6 +119,30 @@ final class LocalAnalysisUITests: XCTestCase {
     }
 
     @MainActor
+    func testAnalysisShowsSelectedPeriodAndNoteDisclosureBeforeSending() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments.append("--reset-ledger-for-ui-testing")
+        app.launch()
+        app.tabBars.buttons["统计"].tap()
+
+        for period in ["今天", "近 7 天", "近 30 天"] {
+            let link = app.buttons["AI 分析\(period)"]
+            XCTAssertTrue(link.waitForExistence(timeout: 5))
+            if !link.isHittable { app.swipeUp() }
+            link.tap()
+            let selected = app.staticTexts["analysisPeriod"]
+            XCTAssertTrue(selected.waitForExistence(timeout: 5))
+            XCTAssertEqual(selected.label, period)
+            let disclosure = app.staticTexts["analysisDisclosure"]
+            XCTAssertTrue(disclosure.isHittable)
+            XCTAssertTrue(disclosure.label.contains("完整备注"))
+            XCTAssertTrue(disclosure.label.contains("远端 AI"))
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+        }
+    }
+
+    @MainActor
     func testOnlyRemoteServiceIsOffered() {
         continueAfterFailure = false
         let app = XCUIApplication()
@@ -357,6 +381,11 @@ final class LocalAnalysisUITests: XCTestCase {
         app.tabBars.buttons["统计"].tap()
         app.buttons["AI 分析近 7 天"].tap()
         app.buttons["sendAnalysisMessage"].tap()
+        XCTAssertTrue(app.alerts.buttons["取消"].waitForExistence(timeout: 5))
+        app.alerts.buttons["取消"].tap()
+        XCTAssertTrue(app.buttons["sendAnalysisMessage"].isEnabled)
+        app.buttons["sendAnalysisMessage"].tap()
+        app.alerts.buttons["确认发送"].tap()
         XCTAssertTrue(app.otherElements["assistantMessage"].waitForExistence(timeout: 40), app.debugDescription)
         let recorded = XCTAttachment(screenshot: app.screenshot())
         recorded.lifetime = .keepAlways

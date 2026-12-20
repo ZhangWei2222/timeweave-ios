@@ -69,7 +69,8 @@ struct AgentCapabilities: Codable, Equatable, Sendable {
     let schemaVersion: Int
     let conversations: Bool
     let memories: Bool
-    enum CodingKeys: String, CodingKey { case schemaVersion = "schema_version", conversations, memories }
+    let analysisEntries: Bool?
+    enum CodingKeys: String, CodingKey { case schemaVersion = "schema_version", conversations, memories, analysisEntries = "analysis_entries" }
 }
 
 struct ConversationSummary: Codable, Equatable, Identifiable, Sendable {

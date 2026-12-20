@@ -9,15 +9,15 @@ struct AIAnalysisView: View {
     @State private var showingServiceSettings = false
     @State private var showingMemories = false
     @State private var confirmingConversationDeletion = false
-    let period: Int
+    let period: AnalysisPeriod
 
-    init(period: Int, store: TimeStore, service: AnalysisServiceSettings) {
+    init(period: AnalysisPeriod, store: TimeStore, service: AnalysisServiceSettings) {
         self.period = period
         self.service = service
         _model = StateObject(wrappedValue: AIChatViewModel(
             clientProvider: { try service.makeClient() },
             serviceScope: { service.remoteAddress + "#" + (service.accountID ?? "remote") }
-        ) { try AnalysisSnapshotBuilder.build(ledger: store.ledger, period: period) })
+        ) { try AnalysisSnapshotBuilder.build(ledger: store.ledger, period: period.rawValue) })
     }
 
     var body: some View {
@@ -70,6 +70,14 @@ struct AIAnalysisView: View {
         .sheet(isPresented: $showingMemories) {
             MemoryManagementView(model: model)
         }
+        .alert(item: $model.detailConfirmation) { confirmation in
+            Alert(
+                title: Text("将\(period.title)的记录发给远端 AI？"),
+                message: Text("将向 \(confirmation.destination) 及其模型服务发送问题、汇总和 \(confirmation.entryCount) 条记录的起止时间、分类与完整备注。对话服务会保存这些数据。在本页追问时，相同记录不再重复确认。"),
+                primaryButton: .default(Text("确认发送")) { model.confirmDetails(confirmation) },
+                secondaryButton: .cancel(Text("取消"))
+            )
+        }
         .confirmationDialog("删除当前对话？", isPresented: $confirmingConversationDeletion, titleVisibility: .visible) {
             Button("删除对话", role: .destructive) { Task { await model.deleteCurrentConversation() } }
             Button("取消", role: .cancel) {}
@@ -86,7 +94,9 @@ struct AIAnalysisView: View {
             HStack {
                 Text("当前服务：远端").font(.subheadline.weight(.semibold))
                 Spacer()
-                Text("近 \(period) 天").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                Text(period.title)
+                    .font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    .accessibilityIdentifier("analysisPeriod")
             }
             Text(service.remoteAddress).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
         }
@@ -132,6 +142,9 @@ struct AIAnalysisView: View {
                         Text(error.localizedDescription).font(.subheadline)
                         if model.mode == .loading {
                             Button("重试") { Task { await model.load() } }
+                        } else if error.retryable, model.error == nil, let turn = model.blockedTurn,
+                                  let original = AnalysisPeriod(rawValue: turn.periodDays), original != period {
+                            Text("请回到「\(original.title)」重试上一条消息。").font(.subheadline)
                         } else if error.retryable {
                             Button("重试", action: model.retry).disabled(model.isSubmitting)
                         }
@@ -177,12 +190,13 @@ struct AIAnalysisView: View {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(turn.question).font(.subheadline).lineLimit(2)
-                        Text("排队中").font(.caption).foregroundStyle(.secondary)
+                        Text(AnalysisPeriod(rawValue: turn.periodDays).map { "\($0.title) · 排队中" } ?? "排队中")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
                     Button("立即发送") { Task { await model.steer(turn) } }
                         .buttonStyle(.bordered)
-                        .disabled(!model.canSteer || model.steeringTurnIDs.contains(turn.id))
+                        .disabled(!model.canSteer(turn) || model.steeringTurnIDs.contains(turn.id))
                 }
                 .padding(8)
                 .background(Palette.background, in: RoundedRectangle(cornerRadius: 10))
@@ -204,13 +218,15 @@ struct AIAnalysisView: View {
                 .disabled(model.mode == .loading)
                 .accessibilityIdentifier("analysisComposer")
             HStack {
-                Text("AI 只接收问题和汇总统计，不读取备注。")
-                    .font(.caption2).foregroundStyle(.secondary)
-                Spacer()
+                Text("提问时，远端 AI 会收到\(period.title)的统计和记录明细，包括起止时间、分类和完整备注。")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityIdentifier("analysisDisclosure")
                 Button(action: model.submit) {
                     Label(model.isSubmitting ? "发送中" : "发送", systemImage: "arrow.up.circle.fill")
                 }
                 .buttonStyle(.borderedProminent).disabled(!model.canSubmit)
+                .fixedSize()
                 .accessibilityIdentifier("sendAnalysisMessage")
             }
             if model.draft.unicodeScalars.count > 500 {

@@ -157,30 +157,32 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
         config.protocolClasses = [StubURLProtocol.self]
         return AgentClient(session: URLSession(configuration: config), baseURL: URL(string: "https://agent.example.com")!)
     }
-    func testRequestUsesMinimalContractAndDecodesAnswer() async throws {
+    private func todaySnapshot() throws -> AnalysisSnapshot {
+        var ledger = TimeLedger()
+        let now = ISO8601DateFormatter().date(from: "2026-10-21T10:00:00Z")!
+        ledger.entries = [.init(start: now.addingTimeInterval(-3600), end: now, note: "讨论明年预算", categoryID: ledger.categories[0].id)]
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+        return try AnalysisSnapshotBuilder.build(ledger: ledger, period: 1, now: now, calendar: calendar)
+    }
+
+    func testRequestIncludesRecordedDetailsAndDecodesAnswer() async throws {
         let client = client { request in
             XCTAssertEqual(request.url?.absoluteString, "https://agent.example.com/v1/analysis")
             XCTAssertEqual(request.httpMethod, "POST")
             XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
             XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
-            var body = request.httpBody ?? Data()
-            if let stream = request.httpBodyStream {
-                stream.open(); defer { stream.close() }
-                var buffer = [UInt8](repeating: 0, count: 4096)
-                while stream.hasBytesAvailable {
-                    let count = stream.read(&buffer, maxLength: buffer.count)
-                    if count <= 0 { break }
-                    body.append(buffer, count: count)
-                }
-            }
-            let object = try JSONSerialization.jsonObject(with: body) as! [String: Any]
+            let object = try JSONSerialization.jsonObject(with: requestBodyData(request)) as! [String: Any]
             XCTAssertEqual(object["question"] as? String, "分析")
             XCTAssertEqual(object["schema_version"] as? Int, 1)
             let snapshot = object["snapshot"] as! [String: Any]
-            XCTAssertEqual(Set(snapshot.keys), ["range", "total_minutes", "categories", "days"])
+            XCTAssertEqual(Set(snapshot.keys), ["range", "total_minutes", "categories", "days", "entries"])
+            let entries = try XCTUnwrap(snapshot["entries"] as? [[String: String]])
+            XCTAssertEqual(entries, [["start": "2026-10-21T17:00:00.000+08:00", "end": "2026-10-21T18:00:00.000+08:00",
+                                      "category": "工作", "note": "讨论明年预算"]])
             return (200, Data(#"{"schema_version":1,"run_id":"run-test","answer":"记录了 60 分钟"}"#.utf8))
         }
-        let response = try await client.analyze(question: "分析", snapshot: snapshot())
+        let response = try await client.analyze(question: "分析", snapshot: todaySnapshot())
         XCTAssertEqual(response.answer, "记录了 60 分钟")
         XCTAssertEqual(response.runID, "run-test")
     }
@@ -322,7 +324,7 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
             XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer " + token)
             switch (request.httpMethod, request.url?.path) {
             case ("GET", "/v1/capabilities"):
-                return (200, Data(#"{"schema_version":1,"conversations":true,"memories":true}"#.utf8))
+                return (200, Data(#"{"schema_version":1,"conversations":true,"memories":true,"analysis_entries":true}"#.utf8))
             case ("POST", "/v1/conversations"):
                 XCTAssertEqual(try requestBodyData(request), Data("{}".utf8))
                 return (201, Data(#"{"conversation_id":"conv-1","principal_id":"remote","title":"新对话","revision":1,"messages":[],"turns":[],"created_at":"2026-11-05T01:00:00Z","updated_at":"2026-11-05T01:00:00Z"}"#.utf8))
@@ -335,6 +337,7 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
         let capabilities = try await client.capabilities()
         XCTAssertTrue(capabilities.conversations)
         XCTAssertTrue(capabilities.memories)
+        XCTAssertEqual(capabilities.analysisEntries, true)
         let conversation = try await client.createConversation()
         XCTAssertEqual(conversation.id, "conv-1")
         XCTAssertEqual(conversation.messages, [])
@@ -403,8 +406,10 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
                 XCTAssertEqual(object["schema_version"] as? Int, 1)
                 XCTAssertEqual(object["message_id"] as? String, "message-stable")
                 XCTAssertEqual(object["question"] as? String, "继续分析")
-                XCTAssertEqual(object["period_days"] as? Int, 7)
-                XCTAssertNotNil(object["snapshot"] as? [String: Any])
+                XCTAssertEqual(object["period_days"] as? Int, 1)
+                let snapshot = try XCTUnwrap(object["snapshot"] as? [String: Any])
+                let entries = try XCTUnwrap(snapshot["entries"] as? [[String: String]])
+                XCTAssertEqual(entries.map { $0["note"] }, ["讨论明年预算"])
                 return (202, Data(#"{"schema_version":1,"message_id":"message-stable","disposition":"started","turn_id":"turn-1","conversation_revision":2}"#.utf8))
             case ("GET", "/v1/conversations/conv-1/turns/turn-1/events"):
                 eventCount.increment()
@@ -418,7 +423,7 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
             }
         }
 
-        let receipt = try await client.submitMessage(conversationID: "conv-1", messageID: "message-stable", question: "继续分析", periodDays: 7, snapshot: snapshot())
+        let receipt = try await client.submitMessage(conversationID: "conv-1", messageID: "message-stable", question: "继续分析", periodDays: 1, snapshot: todaySnapshot())
         let turn = try await client.observeTurn(conversationID: "conv-1", turnID: receipt.turnID)
 
         XCTAssertEqual(postCount.value, 1)

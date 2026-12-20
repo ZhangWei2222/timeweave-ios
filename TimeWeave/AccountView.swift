@@ -133,7 +133,7 @@ struct AccountView: View {
                 if registering {
                     Text("首次注册需先配对。用户名为 3–32 位英文字母、数字、下划线或短横线，密码为 10–128 个字符。")
                 }
-                Text("登录后，分类、记录及备注自动同步至 \(service.remoteAddress)。现有本机数据需另行确认导入。AI 分析只发送问题和汇总统计。")
+                Text("登录后，分类、记录及备注自动同步至 \(service.remoteAddress)。现有本机数据需另行确认导入。AI 分析会在你确认后发送所选时段的明细和完整备注。")
             }
         }
     }

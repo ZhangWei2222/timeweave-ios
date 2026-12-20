@@ -3,9 +3,68 @@ import XCTest
 
 @MainActor
 final class AIChatViewModelTests: XCTestCase {
+    func testOlderServerCanLoadButDoesNotReceiveAnUnsupportedSnapshot() async throws {
+        let legacy = try JSONDecoder().decode(AgentCapabilities.self, from: Data(#"{"schema_version":1,"conversations":false,"memories":false}"#.utf8))
+        let client = ChatClientStub(capabilities: legacy,
+                                    analysisResults: [.failure(.invalidResponse)])
+        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "https://legacy.example.com" }, defaults: isolatedDefaults()) {
+            try self.snapshot()
+        }
+        await model.load()
+        model.submit()
+        await waitUntil { !model.isSubmitting }
+        XCTAssertTrue(model.error?.localizedDescription.contains("升级") == true)
+        let questions = await client.analysisQuestions
+        XCTAssertTrue(questions.isEmpty)
+    }
+
+    func testDetailedAnalysisWaitsForConsentAndBindsItToDestinationAndRecords() async throws {
+        let client = ChatClientStub(
+            capabilities: AgentCapabilities(schemaVersion: 1, conversations: false, memories: false, analysisEntries: true),
+            analysisResults: [.success(AnalysisResponse(schemaVersion: 1, runID: "run-1", answer: "已分析"))]
+        )
+        let selection = ChatSelection(client: client, scope: "https://one.example.com#remote")
+        var ledger = TimeLedger()
+        let now = ISO8601DateFormatter().date(from: "2026-10-21T10:00:00Z")!
+        ledger.entries = [.init(start: now.addingTimeInterval(-3600), end: now, note: "周会", categoryID: ledger.categories[0].id)]
+        let model = AIChatViewModel(clientProvider: { selection.client }, serviceScope: { selection.scope }, defaults: isolatedDefaults()) {
+            try AnalysisSnapshotBuilder.build(ledger: ledger, period: 7, now: now)
+        }
+        await model.load()
+        model.draft = "复盘"
+        model.submit()
+        XCTAssertFalse(model.isSubmitting)
+        let first = try XCTUnwrap(model.detailConfirmation)
+        XCTAssertEqual(first.entryCount, 1)
+        XCTAssertEqual(first.destination, "https://one.example.com")
+        model.detailConfirmation = nil
+        XCTAssertEqual(model.draft, "复盘")
+        let beforeApproval = await client.analysisQuestions
+        XCTAssertTrue(beforeApproval.isEmpty)
+
+        model.submit()
+        model.confirmDetails(try XCTUnwrap(model.detailConfirmation))
+        await waitUntil { !model.isSubmitting }
+        let sent = await client.analysisQuestions
+        XCTAssertEqual(sent, ["复盘"])
+        ledger.entries[0].note = "复盘会"
+        model.draft = "追问"
+        model.submit()
+        let stale = try XCTUnwrap(model.detailConfirmation)
+        selection.scope = "https://two.example.com#remote"
+        model.serviceConfigurationChanged()
+        await waitUntil { model.mode == .single }
+        model.confirmDetails(stale)
+        XCTAssertFalse(model.isSubmitting)
+        model.submit()
+        XCTAssertEqual(model.detailConfirmation?.destination, "https://two.example.com")
+        let afterChange = await client.analysisQuestions
+        XCTAssertEqual(afterChange, ["复盘"])
+    }
+
     func testSingleAnalysisUsesRemoteSnapshotAndRetriesOriginalQuestionWithoutClearingNewDraft() async throws {
         let client = ChatClientStub(
-            capabilities: AgentCapabilities(schemaVersion: 1, conversations: false, memories: false),
+            capabilities: AgentCapabilities(schemaVersion: 1, conversations: false, memories: false, analysisEntries: true),
             analysisResults: [
                 .failure(.transport(.timedOut)),
                 .success(AnalysisResponse(schemaVersion: 1, runID: "run-1", answer: "远端分析完成"))
@@ -43,7 +102,7 @@ final class AIChatViewModelTests: XCTestCase {
     }
 
     func testSingleResponseIsDiscardedWhenServiceChanges() async throws {
-        let single = ChatClientStub(capabilities: AgentCapabilities(schemaVersion: 1, conversations: false, memories: false))
+        let single = ChatClientStub(capabilities: AgentCapabilities(schemaVersion: 1, conversations: false, memories: false, analysisEntries: true))
         let selection = ChatSelection(client: single, scope: "https://one.example.com")
         let model = AIChatViewModel(clientProvider: { selection.client }, serviceScope: { selection.scope }, defaults: isolatedDefaults()) {
             try self.snapshot()
@@ -74,7 +133,7 @@ final class AIChatViewModelTests: XCTestCase {
         ]
         for error in errors {
             let client = ChatClientStub(
-                capabilities: AgentCapabilities(schemaVersion: 2, conversations: false, memories: false),
+                capabilities: AgentCapabilities(schemaVersion: 2, conversations: false, memories: false, analysisEntries: true),
                 capabilitiesError: error == .invalidResponse ? nil : error
             )
             let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "https://agent.example.com" }, defaults: isolatedDefaults()) { try self.snapshot() }
@@ -220,6 +279,23 @@ final class AIChatViewModelTests: XCTestCase {
         XCTAssertTrue(model.canSubmit)
     }
 
+    func testTodayCannotBeSteeredIntoAnActiveWeek() async throws {
+        let active = try turn(status: "running", id: "a")
+        let today = try turn(status: "queued", id: "b", periodDays: 1)
+        let initial = try conversation(id: "conv-1", title: "分析", turns: [active, today], activeTurnID: "a")
+        let client = ChatClientStub(conversations: [initial])
+        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "local" }, defaults: isolatedDefaults()) {
+            try AnalysisSnapshotBuilder.build(ledger: TimeLedger(), period: 1)
+        }
+        await model.load()
+        await model.steer(today)
+        let target = await client.steeredTarget
+        XCTAssertNil(target)
+        XCTAssertEqual(model.queuedTurns.map(\.id), ["b"])
+        await client.finishObservation(with: active)
+        model.cancelPolling()
+    }
+
     func testQueuedTurnsStaySendableAndHandoffAfterSteering() async throws {
         let a = try turn(status: "running", id: "a")
         let b = try turn(status: "queued", id: "b")
@@ -335,11 +411,11 @@ final class AIChatViewModelTests: XCTestCase {
         return try JSONDecoder().decode(Conversation.self, from: Data(#"{"conversation_id":"\#(id)","principal_id":"local","title":"\#(title)","revision":\#(revision),"messages":\#(messageJSON),"turns":\#(turnJSON)\#(activeJSON),"created_at":"2026-11-05T01:00:00Z","updated_at":"2026-11-05T01:00:00Z"}"#.utf8))
     }
 
-    private func turn(status: String, answer: String? = nil, runID: String? = nil, id: String = "turn-1", targetTurnID: String? = nil) throws -> ConversationTurn {
+    private func turn(status: String, answer: String? = nil, runID: String? = nil, id: String = "turn-1", targetTurnID: String? = nil, periodDays: Int = 7) throws -> ConversationTurn {
         let answerJSON = answer.map { #", "answer":"\#($0)""# } ?? ""
         let runJSON = runID.map { #", "run_id":"\#($0)""# } ?? ""
         let targetJSON = targetTurnID.map { #", "target_turn_id":"\#($0)""# } ?? ""
-        let json = #"{"turn_id":"\#(id)","conversation_id":"conv-1","message_id":"message-\#(id)","thread_id":"thread-1","question":"分析","period_days":7,"status":"\#(status)"\#(runJSON)\#(answerJSON)\#(targetJSON),"memory_changes":[],"created_at":"2026-11-05T01:00:00Z","updated_at":"2026-11-05T01:00:01Z"}"#
+        let json = #"{"turn_id":"\#(id)","conversation_id":"conv-1","message_id":"message-\#(id)","thread_id":"thread-1","question":"分析","period_days":\#(periodDays),"status":"\#(status)"\#(runJSON)\#(answerJSON)\#(targetJSON),"memory_changes":[],"created_at":"2026-11-05T01:00:00Z","updated_at":"2026-11-05T01:00:01Z"}"#
         return try JSONDecoder().decode(ConversationTurn.self, from: Data(json.utf8))
     }
 
@@ -393,7 +469,7 @@ private actor ChatClientStub: AgentConversing, AgentAnalyzing {
 
     init(conversations: [Conversation] = [], sendResults: [Result<ConversationInputReceipt, Error>] = [], refreshedConversation: Conversation? = nil,
          resumeResults: [Result<ConversationTurn, Error>] = [], memories: [UserMemory] = [], confirmedMemory: UserMemory? = nil,
-         capabilities: AgentCapabilities = AgentCapabilities(schemaVersion: 1, conversations: true, memories: true),
+         capabilities: AgentCapabilities = AgentCapabilities(schemaVersion: 1, conversations: true, memories: true, analysisEntries: true),
          capabilitiesError: AgentClientError? = nil, analysisResults: [Result<AnalysisResponse, AgentClientError>] = []) {
         self.conversations = conversations
         self.sendResults = sendResults
@@ -514,7 +590,7 @@ private actor DelayedChatClient: AgentConversing, AgentAnalyzing {
     private var continuation: CheckedContinuation<ConversationInputReceipt, Error>?
     private var submitted = false
     init(conversation: Conversation) { self.conversation = conversation }
-    func capabilities() async throws -> AgentCapabilities { AgentCapabilities(schemaVersion: 1, conversations: true, memories: true) }
+    func capabilities() async throws -> AgentCapabilities { AgentCapabilities(schemaVersion: 1, conversations: true, memories: true, analysisEntries: true) }
     func listConversations() async throws -> [ConversationSummary] { [ConversationSummary(id: conversation.id, title: conversation.title, updatedAt: conversation.updatedAt)] }
     func createConversation() async throws -> Conversation { conversation }
     func getConversation(id: String) async throws -> Conversation { conversation }
@@ -544,7 +620,7 @@ private actor SwitchingChatClient: AgentConversing, AgentAnalyzing {
     private var continuation: CheckedContinuation<ConversationInputReceipt, Error>?
     private var submitted = false
     init(conversations: [Conversation]) { self.conversations = conversations }
-    func capabilities() async throws -> AgentCapabilities { AgentCapabilities(schemaVersion: 1, conversations: true, memories: true) }
+    func capabilities() async throws -> AgentCapabilities { AgentCapabilities(schemaVersion: 1, conversations: true, memories: true, analysisEntries: true) }
     func listConversations() async throws -> [ConversationSummary] { conversations.map { ConversationSummary(id: $0.id, title: $0.title, updatedAt: $0.updatedAt) } }
     func createConversation() async throws -> Conversation { conversations[0] }
     func getConversation(id: String) async throws -> Conversation { conversations.first { $0.id == id }! }
