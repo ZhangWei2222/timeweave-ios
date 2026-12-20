@@ -3,6 +3,88 @@ import XCTest
 
 @MainActor
 final class AIChatViewModelTests: XCTestCase {
+    func testSingleAnalysisUsesRemoteSnapshotAndRetriesOriginalQuestionWithoutClearingNewDraft() async throws {
+        let client = ChatClientStub(
+            capabilities: AgentCapabilities(schemaVersion: 1, conversations: false, memories: false),
+            analysisResults: [
+                .failure(.transport(.timedOut)),
+                .success(AnalysisResponse(schemaVersion: 1, runID: "run-1", answer: "远端分析完成"))
+            ]
+        )
+        var snapshots = 0
+        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "https://agent.example.com" }, defaults: isolatedDefaults()) {
+            snapshots += 1
+            return try self.snapshot()
+        }
+
+        await model.load()
+        XCTAssertEqual(model.mode, .single)
+        XCTAssertNil(model.currentConversation)
+        XCTAssertFalse(model.supportsMemories)
+        XCTAssertTrue(model.canSubmit)
+        model.draft = " 分析近七天 "
+        model.submit()
+        XCTAssertFalse(model.canSubmit)
+        await waitUntil { !model.isSubmitting }
+        XCTAssertEqual(model.error, .transport(.timedOut))
+        XCTAssertEqual(model.draft, " 分析近七天 ")
+        model.retry()
+        model.draft = "新的问题"
+        await waitUntil { !model.isSubmitting }
+
+        let questions = await client.analysisQuestions
+        XCTAssertEqual(questions, ["分析近七天", "分析近七天"])
+        XCTAssertEqual(snapshots, 2)
+        XCTAssertNil(model.error)
+        XCTAssertEqual(model.messages.map(\.role), [.user, .assistant])
+        XCTAssertEqual(model.messages.map(\.text), ["分析近七天", "远端分析完成"])
+        XCTAssertEqual(model.messages.last?.turnID, "run-1")
+        XCTAssertEqual(model.draft, "新的问题")
+    }
+
+    func testSingleResponseIsDiscardedWhenServiceChanges() async throws {
+        let single = ChatClientStub(capabilities: AgentCapabilities(schemaVersion: 1, conversations: false, memories: false))
+        let selection = ChatSelection(client: single, scope: "https://one.example.com")
+        let model = AIChatViewModel(clientProvider: { selection.client }, serviceScope: { selection.scope }, defaults: isolatedDefaults()) {
+            try self.snapshot()
+        }
+        await model.load()
+        model.submit()
+        await single.waitForAnalysis()
+
+        selection.client = ChatClientStub(conversations: [try conversation(id: "next", title: "新服务")])
+        selection.scope = "https://two.example.com"
+        model.serviceConfigurationChanged()
+        await waitUntil { model.mode == .chat }
+        await single.finishAnalysis()
+        await settle()
+
+        XCTAssertFalse(model.isSubmitting)
+        XCTAssertTrue(model.messages.isEmpty)
+        XCTAssertEqual(model.currentConversation?.id, "next")
+        XCTAssertNil(model.error)
+    }
+
+    func testCapabilityFailuresNeverSwitchToSingleAnalysis() async {
+        let errors: [AgentClientError] = [
+            .transport(.notConnectedToInternet),
+            .server(code: "unauthorized", message: "请登录", retryable: false, runID: nil),
+            .server(code: "not_found", message: "接口不存在", retryable: false, runID: nil),
+            .invalidResponse
+        ]
+        for error in errors {
+            let client = ChatClientStub(
+                capabilities: AgentCapabilities(schemaVersion: 2, conversations: false, memories: false),
+                capabilitiesError: error == .invalidResponse ? nil : error
+            )
+            let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "https://agent.example.com" }, defaults: isolatedDefaults()) { try self.snapshot() }
+            await model.load()
+            XCTAssertEqual(model.mode, .loading)
+            XCTAssertEqual(model.error, error)
+            XCTAssertFalse(model.canSubmit)
+        }
+    }
+
     func testChatLoadsLatestConversationAndPersistsSelection() async throws {
         let defaults = isolatedDefaults()
         let latest = try conversation(id: "conv-latest", title: "最近对话")
@@ -53,6 +135,24 @@ final class AIChatViewModelTests: XCTestCase {
         XCTAssertEqual(ids[0], ids[1])
         XCTAssertEqual(snapshots, 2)
         XCTAssertEqual(model.messages.last?.text, "工作 60 分钟")
+    }
+
+    func testRetryAfterAcceptedMessageRefreshesWithoutResubmitting() async throws {
+        let base = try conversation(id: "conv-1", title: "对话")
+        let refreshed = try conversation(id: "conv-1", title: "分析", revision: 2)
+        let client = ChatClientStub(conversations: [base], sendResults: [.success(receipt(revision: 2))], refreshedConversation: refreshed)
+        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "https://agent.example.com" }, defaults: isolatedDefaults()) { try self.snapshot() }
+        await model.load()
+        await client.failNextRefresh()
+        model.submit()
+        await waitUntil { !model.isSubmitting && model.error != nil }
+        XCTAssertEqual(model.error, .transport(.timedOut))
+
+        model.retry()
+        await waitUntil { model.currentConversation?.revision == 2 }
+        XCTAssertNil(model.error)
+        let ids = await client.submittedMessageIDs()
+        XCTAssertEqual(ids.count, 1)
     }
 
     func testEnvironmentChangeRejectsStaleResult() async throws {
@@ -264,13 +364,17 @@ private func receipt(turnID: String = "turn-1", disposition: ConversationInputRe
 
 @MainActor
 private final class ChatSelection {
-    var client: any AgentConversing
+    var client: any AgentConversing & AgentAnalyzing
     var scope: String
-    init(client: any AgentConversing, scope: String) { self.client = client; self.scope = scope }
+    init(client: any AgentConversing & AgentAnalyzing, scope: String) { self.client = client; self.scope = scope }
 }
 
-private actor ChatClientStub: AgentConversing {
+private actor ChatClientStub: AgentConversing, AgentAnalyzing {
     private let fixedCapabilities: AgentCapabilities
+    private let capabilitiesError: AgentClientError?
+    private var analysisResults: [Result<AnalysisResponse, AgentClientError>]
+    private var heldAnalysis: CheckedContinuation<AnalysisResponse, Never>?
+    private(set) var analysisQuestions: [String] = []
     private var conversations: [Conversation]
     private var sendResults: [Result<ConversationInputReceipt, Error>]
     private var refreshedConversation: Conversation?
@@ -281,6 +385,7 @@ private actor ChatClientStub: AgentConversing {
     private var resumeResults: [Result<ConversationTurn, Error>]
     private var resumedIDs: [String] = []
     private var shouldHoldRefresh = false
+    private var shouldFailRefresh = false
     private var heldRefresh: CheckedContinuation<Conversation, Never>?
     private var observations: [String: CheckedContinuation<ConversationTurn, Never>] = [:]
     private(set) var steeredTarget: String?
@@ -288,24 +393,49 @@ private actor ChatClientStub: AgentConversing {
 
     init(conversations: [Conversation] = [], sendResults: [Result<ConversationInputReceipt, Error>] = [], refreshedConversation: Conversation? = nil,
          resumeResults: [Result<ConversationTurn, Error>] = [], memories: [UserMemory] = [], confirmedMemory: UserMemory? = nil,
-         capabilities: AgentCapabilities = AgentCapabilities(schemaVersion: 1, conversations: true, memories: true)) {
+         capabilities: AgentCapabilities = AgentCapabilities(schemaVersion: 1, conversations: true, memories: true),
+         capabilitiesError: AgentClientError? = nil, analysisResults: [Result<AnalysisResponse, AgentClientError>] = []) {
         self.conversations = conversations
         self.sendResults = sendResults
         self.refreshedConversation = refreshedConversation
         self.memories = memories
         self.confirmedMemory = confirmedMemory
         self.fixedCapabilities = capabilities
+        self.capabilitiesError = capabilitiesError
+        self.analysisResults = analysisResults
         self.resumeResults = resumeResults
     }
 
     func capabilities() async throws -> AgentCapabilities {
+        if let capabilitiesError { throw capabilitiesError }
         return fixedCapabilities
+    }
+    func analyze(question: String, snapshot: AnalysisSnapshot) async throws -> AnalysisResponse {
+        analysisQuestions.append(question)
+        XCTAssertEqual(snapshot.days.count, 7)
+        if !analysisResults.isEmpty { return try analysisResults.removeFirst().get() }
+        return await withCheckedContinuation { heldAnalysis = $0 }
+    }
+    func waitForAnalysis() async {
+        for _ in 0..<200 {
+            if heldAnalysis != nil { return }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        XCTFail("analysis was not submitted")
+    }
+    func finishAnalysis() {
+        heldAnalysis?.resume(returning: AnalysisResponse(schemaVersion: 1, runID: "old-run", answer: "旧答案"))
+        heldAnalysis = nil
     }
     func listConversations() async throws -> [ConversationSummary] {
         conversations.map { ConversationSummary(id: $0.id, title: $0.title, updatedAt: $0.updatedAt) }
     }
     func createConversation() async throws -> Conversation { conversations[0] }
     func getConversation(id: String) async throws -> Conversation {
+        if shouldFailRefresh {
+            shouldFailRefresh = false
+            throw AgentClientError.transport(.timedOut)
+        }
         if shouldHoldRefresh {
             shouldHoldRefresh = false
             return await withCheckedContinuation { heldRefresh = $0 }
@@ -341,6 +471,7 @@ private actor ChatClientStub: AgentConversing {
         XCTFail("turn was not observed: \(turn.id)")
     }
     func holdNextRefresh() { shouldHoldRefresh = true }
+    func failNextRefresh() { shouldFailRefresh = true }
     func waitForHeldRefresh() async {
         for _ in 0..<200 {
             if heldRefresh != nil { return }
@@ -377,7 +508,8 @@ private actor ChatClientStub: AgentConversing {
     func resumedTurnIDs() -> [String] { resumedIDs }
 }
 
-private actor DelayedChatClient: AgentConversing {
+private actor DelayedChatClient: AgentConversing, AgentAnalyzing {
+    func analyze(question: String, snapshot: AnalysisSnapshot) async throws -> AnalysisResponse { fatalError() }
     private let conversation: Conversation
     private var continuation: CheckedContinuation<ConversationInputReceipt, Error>?
     private var submitted = false
@@ -406,7 +538,8 @@ private actor DelayedChatClient: AgentConversing {
     func finish(with receipt: ConversationInputReceipt) { continuation?.resume(returning: receipt); continuation = nil }
 }
 
-private actor SwitchingChatClient: AgentConversing {
+private actor SwitchingChatClient: AgentConversing, AgentAnalyzing {
+    func analyze(question: String, snapshot: AnalysisSnapshot) async throws -> AnalysisResponse { fatalError() }
     private let conversations: [Conversation]
     private var continuation: CheckedContinuation<ConversationInputReceipt, Error>?
     private var submitted = false

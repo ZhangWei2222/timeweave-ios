@@ -238,7 +238,7 @@ struct AgentClient: AgentAnalyzing, AgentConversing {
     let session: URLSession
     let baseURL: URL
     let accessToken: String?
-    init(session: URLSession = analysisSession, baseURL: URL = URL(string: "http://127.0.0.1:8787")!, accessToken: String? = nil) {
+    init(session: URLSession = analysisSession, baseURL: URL, accessToken: String? = nil) {
         self.session = session
         self.baseURL = baseURL
         self.accessToken = accessToken

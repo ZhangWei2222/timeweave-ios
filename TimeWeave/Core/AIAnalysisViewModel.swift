@@ -12,7 +12,7 @@ final class AIAnalysisViewModel: ObservableObject {
     private var task: Task<Void, Never>?
     private var generation = UUID()
 
-    init(client: any AgentAnalyzing = AgentClient(), snapshotBuilder: @escaping @MainActor () throws -> AnalysisSnapshot) {
+    init(client: any AgentAnalyzing, snapshotBuilder: @escaping @MainActor () throws -> AnalysisSnapshot) {
         self.clientProvider = { client }
         self.snapshotBuilder = snapshotBuilder
     }
@@ -72,6 +72,7 @@ final class AIAnalysisViewModel: ObservableObject {
 enum AIChatMode: Equatable, Sendable {
     case loading
     case chat
+    case single
 }
 
 @MainActor
@@ -97,7 +98,7 @@ final class AIChatViewModel: ObservableObject {
         let messageID: String
     }
 
-    private let clientProvider: @MainActor () throws -> any AgentConversing
+    private let clientProvider: @MainActor () throws -> any AgentConversing & AgentAnalyzing
     private let serviceScope: @MainActor () -> String
     private let defaults: UserDefaults
     private let snapshotBuilder: @MainActor () throws -> AnalysisSnapshot
@@ -109,7 +110,7 @@ final class AIChatViewModel: ObservableObject {
     private var minimumRevision: UInt64 = 0
     private var generation = UUID()
 
-    init(clientProvider: @escaping @MainActor () throws -> any AgentConversing,
+    init(clientProvider: @escaping @MainActor () throws -> any AgentConversing & AgentAnalyzing,
          serviceScope: @escaping @MainActor () -> String,
          defaults: UserDefaults = .standard,
          snapshotBuilder: @escaping @MainActor () throws -> AnalysisSnapshot) {
@@ -121,7 +122,11 @@ final class AIChatViewModel: ObservableObject {
 
     var canSubmit: Bool {
         let count = draft.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.count
-        return !isSubmitting && !isSwitchingConversation && mode == .chat && currentConversation != nil && (1...500).contains(count)
+        return readyToSubmit && (1...500).contains(count)
+    }
+
+    private var readyToSubmit: Bool {
+        !isSubmitting && !isSwitchingConversation && (mode == .single || (mode == .chat && currentConversation != nil))
     }
 
     var queuedTurns: [ConversationTurn] {
@@ -148,9 +153,14 @@ final class AIChatViewModel: ObservableObject {
         do {
             let client = try clientProvider()
             let capabilities = try await client.capabilities()
+            guard generation == expectedGeneration, !Task.isCancelled else { return }
             guard capabilities.schemaVersion == 1 else { throw AgentClientError.invalidResponse }
             guard capabilities.conversations else {
-                throw AgentClientError.configuration("当前服务未启用对话。")
+                if currentConversation != nil { resetServiceState() }
+                mode = .single
+                memoryPreferences = MemoryPreferences(proactiveEnabled: false)
+                error = nil
+                return
             }
             let summaries = try await client.listConversations()
             guard generation == expectedGeneration, !Task.isCancelled else { return }
@@ -186,8 +196,8 @@ final class AIChatViewModel: ObservableObject {
     }
 
     private func submit(_ submission: PendingSubmission, clearingDraftAt submittedDraftRevision: UInt64?) {
-        guard let conversationID = currentConversation?.id else { return }
-        let client: any AgentConversing
+        let conversationID = currentConversation?.id
+        let client: any AgentConversing & AgentAnalyzing
         do { client = try clientProvider() }
         catch { self.error = normalized(error); return }
         let snapshot: AnalysisSnapshot
@@ -204,14 +214,26 @@ final class AIChatViewModel: ObservableObject {
         submissionTask = Task { [weak self, client] in
             guard let self else { return }
             do {
-                let receipt = try await client.submitMessage(conversationID: conversationID, messageID: submission.messageID,
-                                                            question: submission.question, periodDays: snapshot.days.count, snapshot: snapshot)
-                guard self.generation == expectedGeneration, !Task.isCancelled else { return }
-                self.minimumRevision = max(self.minimumRevision, receipt.conversationRevision)
+                if let conversationID {
+                    let receipt = try await client.submitMessage(conversationID: conversationID, messageID: submission.messageID,
+                                                                question: submission.question, periodDays: snapshot.days.count, snapshot: snapshot)
+                    guard self.generation == expectedGeneration, !Task.isCancelled else { return }
+                    self.minimumRevision = max(self.minimumRevision, receipt.conversationRevision)
+                } else {
+                    let result = try await client.analyze(question: submission.question, snapshot: snapshot)
+                    guard self.generation == expectedGeneration, !Task.isCancelled else { return }
+                    let now = Date().ISO8601Format()
+                    self.messages = [
+                        ChatMessage(id: submission.messageID, turnID: result.runID, role: .user, text: submission.question, createdAt: now),
+                        ChatMessage(id: "answer-" + submission.messageID, turnID: result.runID, role: .assistant, text: result.answer, createdAt: now)
+                    ]
+                }
                 self.pendingSubmission = nil
                 if self.draftRevision == submittedDraftRevision { self.draft = "" }
                 self.finishSubmitting()
-                await self.refreshAndObserve(client: client, conversationID: conversationID, expectedGeneration: expectedGeneration)
+                if let conversationID {
+                    await self.refreshAndObserve(client: client, conversationID: conversationID, expectedGeneration: expectedGeneration)
+                }
             } catch {
                 guard self.generation == expectedGeneration, !Task.isCancelled else { return }
                 self.error = self.normalized(error)
@@ -241,12 +263,13 @@ final class AIChatViewModel: ObservableObject {
     }
 
     func retry() {
-        guard !isSubmitting, !isSwitchingConversation, let conversationID = currentConversation?.id else { return }
+        guard readyToSubmit else { return }
         if let pendingSubmission, error != nil {
             let currentQuestion = draft.trimmingCharacters(in: .whitespacesAndNewlines)
             submit(pendingSubmission, clearingDraftAt: currentQuestion == pendingSubmission.question ? draftRevision : nil)
             return
         }
+        guard let conversationID = currentConversation?.id else { return }
         if let blockedTurn, blockedTurn.status == .paused, blockedTurn.retryable == true {
             submit(PendingSubmission(question: blockedTurn.question, messageID: blockedTurn.messageID), clearingDraftAt: nil)
             return
@@ -273,6 +296,11 @@ final class AIChatViewModel: ObservableObject {
     }
 
     func serviceConfigurationChanged() {
+        resetServiceState()
+        loadTask = Task { [weak self] in await self?.load() }
+    }
+
+    private func resetServiceState() {
         cancelPolling()
         pendingSubmission = nil
         minimumRevision = 0
@@ -284,7 +312,6 @@ final class AIChatViewModel: ObservableObject {
         supportsMemories = false
         memoryPreferences = MemoryPreferences(proactiveEnabled: true)
         error = nil
-        loadTask = Task { [weak self] in await self?.load() }
     }
 
     func newConversation() async {
@@ -437,7 +464,7 @@ final class AIChatViewModel: ObservableObject {
             startObservingIfNeeded(client: client)
         } catch {
             guard generation == expectedGeneration, !Task.isCancelled else { return }
-            if error == nil { self.error = normalized(error) }
+            if self.error == nil { self.error = normalized(error) }
         }
     }
 

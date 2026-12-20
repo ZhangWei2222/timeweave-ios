@@ -24,23 +24,13 @@
 
 真机运行：在 Xcode 的 Settings > Accounts 登录 Apple 账户，连接并信任 iPhone，启用开发者模式，在 Signing & Capabilities 选择自己的 Team，选择该手机后运行。工程不包含个人签名身份。
 
-## V4 AI 多轮时间分析
+## 远端 AI 时间分析
 
-在 Mac 的 `selfweave-agent` 仓库设置 `SELFWEAVE_MODEL_BASE_URL`、`SELFWEAVE_MODEL_API_KEY`、`SELFWEAVE_MODEL_NAME`，运行 `go run ./cmd/selfweave-server`。在 App 打开「统计 → AI 分析近 7／30 天」即可连续追问、新建或删除对话，并管理 AI 提议的长期记忆。
+进入「统计 → AI 分析近 7／30 天 → 右上角服务设置」。App 默认使用 `https://api.super-vivian.top`，只允许 HTTPS 远端域名和可选端口。升级时保留已有远端地址和该地址绑定的钥匙串凭证，忽略旧版本地服务选项。缺少凭证、网络失败或鉴权失败时直接提示，绝不改用手机或 Mac 上的分析服务。
 
-App 默认连接 `http://127.0.0.1:8787`，发送统计范围、时区、总分钟、分类名称/分钟、每日日期/分钟和问题。不会发送原始记录、备注或 UUID；模型密钥只保存在服务端。问题、聚合数据、对话与运行证据会保存在当前服务所在机器的私有状态目录。
+App 先请求 `GET /v1/capabilities`。支持对话时，可连续追问、切换对话、管理记忆，使用稳定的 `message_id` 向 `/v1/conversations/{id}/inputs` 提交。服务明确返回 `conversations=false` 时，在同一远端使用 `POST /v1/analysis`，每次提问独立处理。模型只收到问题、统计范围、时区、总分钟、分类名称及分钟、每日日期及分钟。原始记录、备注和记录 UUID 不进入 AI 请求。模型密钥只配置在服务器上。
 
-服务端持久保存 Conversation；每次提问创建独立 Turn，并在 V3 长任务运行时中使用独立 Thread。模型收到已确认记忆、较早历史摘要、最近消息和当前问题，但本轮统计事实必须重新读取当前快照。重复提交使用稳定 `message_id`，不会重复执行同一轮。旧版服务仍可回退到单轮 `/v1/analysis`。
-
-先读 [对话上下文学习指南](docs/conversational-context-learning-guide.md)，它沿真实请求链解释 Conversation／Turn／Thread／Run、幂等、上下文投影、受控记忆、远端身份与崩溃恢复，不要求学习 Go 语法。详细取舍见 [技术方案](docs/superpowers/specs/2026-11-04-conversational-context-memory-design.md)，iOS 实施步骤见 [实现计划](docs/superpowers/plans/2026-11-05-conversational-chat-ui.md)。Agent 端实现计划位于 `selfweave-agent/docs/superpowers/plans/2026-11-05-conversational-context.md`。
-
-### 本地／远端开关
-
-进入「统计 → AI 分析近 7／30 天 → 右上角服务设置」，选择本地或远端并保存。两边地址分别保存，每次只提交当前选中环境；另一环境的未保存草稿不影响当前环境。选择跨重启保留，不用重新编译；失败不会自动切到另一边。保存配置会取消在途请求并清空旧结果，但不能撤回服务端已收到的分析。
-
-- 本地：默认 `http://127.0.0.1:8787`，适合模拟器访问 Mac。真机与 Mac 在同一可信局域网时可改为 `http://<Mac 的内网 IP>:8787` 或 `.local` 主机名；此时 Agent 必须配置访问令牌，App 的本地设置也要填写同一令牌。还需允许 App 本地网络权限，让 Mac 服务监听对应内网接口并配置防火墙。不要把局域网明文入口暴露到公网。
-- 远端：填写 HTTPS 服务地址和该服务的访问令牌；地址只填协议、主机及可选端口，不加接口路径。Agent 配置有效令牌后才允许监听非回环地址；公网 TLS 应由反向代理终止，不要把明文服务端口直接暴露到公网。
-- 令牌：填写的是 selfweave 服务的 Bearer 令牌，**不是阿里云 AK，也不是百炼 API Key**。远端和局域网地址都按各自 origin 绑定令牌，仅保存在当前设备钥匙串，不在设置里回显；空输入表示保留该地址已有令牌。更换地址或环境后需重新提供对应令牌，不会把旧地址令牌发给新地址。可在设置中显式删除。
+服务令牌是 SelfWeave 的 Bearer 令牌。地址按 origin 区分，留空保留该地址已有的令牌。请勿填写阿里云 AK 或模型密钥。扫码配对或更换凭证后，App 取消在途请求并清空旧结果，已到达服务端的请求无法撤回。
 
 个人 ECS 启用设备配对后，可在 Mac 使用已经配置好的阿里云 Workbench CLI 生成二维码：
 
@@ -48,9 +38,9 @@ App 默认连接 `http://127.0.0.1:8787`，发送统计范围、时区、总分�
 bash scripts/pair-iphone.sh <地域> <实例ID> https://api.super-vivian.top
 ```
 
-确认 App 的远端地址一致，点「远端 → 扫码配对」，在五分钟内扫描。配对后同一设备继续使用钥匙串凭证；更换设备、清除或撤销凭证后再配对。脚本依赖 Mac 上的 `jq`，管理令牌只在 ECS 上读取。未启用配对的旧服务可以继续手动配置令牌。
+确认 App 的远端地址一致，点「扫码配对」，在五分钟内扫描。配对后同一设备继续使用钥匙串凭证；更换设备、清除或撤销凭证后再配对。脚本依赖 Mac 上的 `jq`，管理令牌只在 ECS 上读取。未启用配对的旧服务可以继续手动配置令牌。
 
-所有请求拒绝 HTTP 重定向；远端不支持明文 HTTP，不绕过 TLS 证书校验。UserDefaults 仅保存环境与地址；Keychain 使用设备本地、解锁时可用的保护，不通过 iCloud 同步。重新安装可能仍保留同签名 App 的钥匙串条目，需要撤销时显式删除或轮换服务端令牌。
+所有请求拒绝 HTTP 重定向；远端不支持明文 HTTP，不绕过 TLS 证书校验。UserDefaults 仅保存服务地址等非敏感设置；Keychain 使用设备本地、解锁时可用的保护，不通过 iCloud 同步。重新安装可能仍保留同签名 App 的钥匙串条目，需要撤销时显式删除或轮换服务端令牌。
 
 远端服务的产品级启动方式：
 
@@ -63,16 +53,13 @@ go run ./cmd/selfweave-server --listen 0.0.0.0:8787 --state-dir .selfweave
 
 测试设置页的远端令牌功能时应使用签名的模拟器构建（Xcode 默认即可）；`CODE_SIGNING_ALLOWED=NO` 仅用于编译检查，未签名 App 调用 Keychain 会报 `-34018`。模拟器 UI 验证可指定 `CODE_SIGN_IDENTITY=- CODE_SIGNING_ALLOWED=YES DEVELOPMENT_TEAM=<自己的 Team>`；不要关闭钥匙串保护来迁就未签名测试。
 
-端到端 UI 测试通过单独的 `TimeWeaveLocalAnalysis` scheme 显式执行。使用全新模拟器（成功用例会创建一条 60 分钟的测试记录），先启动本机服务：
+UI 验证在独立模拟器使用历史命名的 `TimeWeaveLocalAnalysis` scheme。无需启动本地服务。成功分析用例需要已配对的专用测试账号，会向远端发送测试统计。未配置凭证的模拟器可以运行以下设置检查。
 
 ```sh
 xcodebuild -project TimeWeave.xcodeproj -scheme TimeWeaveLocalAnalysis \
-  -destination 'platform=iOS Simulator,id=<全新模拟器的 UDID>' \
-  -only-testing:TimeWeaveLocalAnalysisTests/LocalAnalysisUITests/testSnapshotAnalysisReachesServerAndDisplaysAnswer \
-  CODE_SIGNING_ALLOWED=NO test
+  -destination 'platform=iOS Simulator,id=<模拟器的 UDID>' \
+  -only-testing:TimeWeaveLocalAnalysisTests/LocalAnalysisUITests/testOnlyRemoteServiceIsOffered test
 ```
-
-验证服务未启动的错误页时，先停止服务，将 `-only-testing` 的方法改为 `testUnavailableServerShowsRetry`。两种测试的外部服务前提相反，应分别运行。
 
 ## 自动验证
 

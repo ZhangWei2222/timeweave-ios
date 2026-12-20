@@ -17,7 +17,7 @@ struct AIAnalysisView: View {
         _service = StateObject(wrappedValue: service)
         _model = StateObject(wrappedValue: AIChatViewModel(
             clientProvider: { try service.makeClient() },
-            serviceScope: { service.currentAddress }
+            serviceScope: { service.remoteAddress }
         ) { try AnalysisSnapshotBuilder.build(ledger: store.ledger, period: period) })
     }
 
@@ -73,26 +73,30 @@ struct AIAnalysisView: View {
     private var serviceHeader: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack {
-                Text("当前服务：\(service.environment.title)").font(.subheadline.weight(.semibold))
+                Text("当前服务：远端").font(.subheadline.weight(.semibold))
                 Spacer()
                 Text("近 \(period) 天").font(.caption.weight(.medium)).foregroundStyle(.secondary)
             }
-            Text(service.currentAddress).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            Text(service.remoteAddress).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private var analysisInProgress: Bool {
+        model.isObserving || (model.mode == .single && model.isSubmitting)
+    }
+
     private var timeline: some View {
         ScrollView {
             LazyVStack(spacing: 12) {
-                if model.messages.isEmpty && model.error == nil && model.blockedTurnError == nil && !model.isObserving {
+                if model.messages.isEmpty && model.error == nil && model.blockedTurnError == nil && !analysisInProgress {
                     VStack(spacing: 10) {
                         Image(systemName: "sparkles")
                             .font(.largeTitle)
                             .foregroundStyle(Palette.accent)
                         Text("开始一段分析").font(.headline)
-                        Text("可以追问上一轮，也可以明确说“记住……”保存稳定目标。")
+                        Text(model.mode == .single ? "当前远端提供单轮分析，每次提问独立处理。" : "可以追问上一轮，也可以明确说“记住……”保存稳定目标。")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -102,7 +106,7 @@ struct AIAnalysisView: View {
                 ForEach(model.messages) { message in
                     messageBubble(message)
                 }
-                if model.isObserving {
+                if analysisInProgress {
                     HStack(spacing: 8) {
                         ProgressView()
                         Text("Agent 正在分析…").font(.subheadline).foregroundStyle(.secondary)
@@ -184,7 +188,7 @@ struct AIAnalysisView: View {
                 }
                 .frame(maxHeight: 160)
             }
-            TextField("继续追问，或说“记住……”", text: $model.draft, axis: .vertical)
+            TextField(model.mode == .single ? "输入要独立分析的问题" : "继续追问，或说“记住……”", text: $model.draft, axis: .vertical)
                 .lineLimit(2...6).textFieldStyle(.roundedBorder)
                 .disabled(model.mode == .loading)
                 .accessibilityIdentifier("analysisComposer")
@@ -336,41 +340,19 @@ private struct AnalysisServiceSettingsView: View {
         NavigationStack {
             Form {
                 Section {
-                    Picker("请求环境", selection: $draft.environment) {
-                        ForEach(AnalysisEnvironment.allCases) { Text($0.title).tag($0) }
-                    }.pickerStyle(.segmented)
-                } footer: {
-                    Text("保存后立即切换并取消当前请求，不会自动切到另一环境。已发出的请求无法从服务端撤回。")
-                }
-                if draft.environment == .local {
-                    Section {
-                        addressField("本地服务地址", text: $draft.localAddress)
-                            .accessibilityIdentifier("localServiceAddress")
-                        SecureField("局域网访问令牌（回环服务可留空）", text: $draft.token)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled()
-                            .privacySensitive().accessibilityIdentifier("localAccessToken")
-                        if draft.localAddress == service.localAddress {
-                            Button("删除已保存的本地令牌", role: .destructive) { confirmingDelete = true }
-                        }
-                    } header: { Text("本地服务") } footer: {
-                        Text("模拟器使用 127.0.0.1；真机请填 Mac 的局域网地址并填写服务令牌。手机的 127.0.0.1 指手机自己。Mac 服务还需监听对应内网接口并允许防火墙访问。")
+                    addressField("HTTPS 远端地址", text: $draft.remoteAddress)
+                        .accessibilityIdentifier("remoteServiceAddress")
+                    Button(action: openPairingScanner) {
+                        Label("扫码配对", systemImage: "qrcode.viewfinder")
+                    }.accessibilityIdentifier("scanRemotePairingCode")
+                    SecureField("访问令牌（留空保留原令牌）", text: $draft.token)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .privacySensitive().accessibilityIdentifier("remoteAccessToken")
+                    if draft.remoteAddress == service.remoteAddress {
+                        Button("删除已保存的远端令牌", role: .destructive) { confirmingDelete = true }
                     }
-                } else {
-                    Section {
-                        addressField("HTTPS 远端地址", text: $draft.remoteAddress)
-                            .accessibilityIdentifier("remoteServiceAddress")
-                        Button(action: openPairingScanner) {
-                            Label("扫码配对", systemImage: "qrcode.viewfinder")
-                        }.accessibilityIdentifier("scanRemotePairingCode")
-                        SecureField("访问令牌（留空保留原令牌）", text: $draft.token)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled()
-                            .privacySensitive().accessibilityIdentifier("remoteAccessToken")
-                        if draft.remoteAddress == service.remoteAddress {
-                            Button("删除已保存的远端令牌", role: .destructive) { confirmingDelete = true }
-                        }
-                    } header: { Text("远端服务") } footer: {
-                        Text("扫描此服务生成的一次性二维码。配对后凭证会保存在设备钥匙串，以后可以直接使用。旧版服务仍可手动填写访问令牌。")
-                    }
+                } header: { Text("远端服务") } footer: {
+                    Text("扫描此服务生成的一次性二维码。配对后凭证会保存在设备钥匙串，以后可以直接使用。旧版服务仍可手动填写访问令牌。")
                 }
                 if pairingInProgress { ProgressView("正在配对…") }
                 if let error { Section { Text(error).foregroundStyle(.red).accessibilityIdentifier("serviceSettingsError") } }
@@ -386,10 +368,10 @@ private struct AnalysisServiceSettingsView: View {
                         .disabled(pairingInProgress)
                 }
             }
-            .confirmationDialog("删除 \(draft.environment == .local ? service.localAddress : service.remoteAddress) 的访问令牌？", isPresented: $confirmingDelete, titleVisibility: .visible) {
+            .confirmationDialog("删除 \(service.remoteAddress) 的访问令牌？", isPresented: $confirmingDelete, titleVisibility: .visible) {
                 Button("删除令牌", role: .destructive) {
                     do {
-                        try service.removeToken(environment: draft.environment)
+                        try service.removeRemoteToken()
                         didChange()
                         draft.token = ""
                         error = nil

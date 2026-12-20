@@ -11,11 +11,11 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
         StubURLProtocol.set(handler)
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StubURLProtocol.self]
-        return AgentClient(session: URLSession(configuration: config))
+        return AgentClient(session: URLSession(configuration: config), baseURL: URL(string: "https://agent.example.com")!)
     }
     func testRequestUsesMinimalContractAndDecodesAnswer() async throws {
         let client = client { request in
-            XCTAssertEqual(request.url?.absoluteString, "http://127.0.0.1:8787/v1/analysis")
+            XCTAssertEqual(request.url?.absoluteString, "https://agent.example.com/v1/analysis")
             XCTAssertEqual(request.httpMethod, "POST")
             XCTAssertEqual(request.value(forHTTPHeaderField: "Content-Type"), "application/json")
             XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
@@ -78,7 +78,6 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
         try await settings.pairRemote(qrPayload: "https://API.example.com:443/#timeweave-pair=\(code)", address: "https://api.example.com", session: session)
 
         let reloaded = AnalysisServiceSettings(defaults: defaults, tokens: vault)
-        XCTAssertEqual(reloaded.environment, .remote)
         XCTAssertEqual(try reloaded.makeClient().baseURL.absoluteString, "https://api.example.com")
         XCTAssertEqual(try reloaded.makeClient().accessToken, token)
         let preferences = try XCTUnwrap(defaults.data(forKey: "analysis.service.v1"))
@@ -114,7 +113,7 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
         let settings = AnalysisServiceSettings(defaults: defaults, tokens: MemoryAnalysisTokens())
         let token = String(repeating: "B", count: 42) + "A"
         let code = String(repeating: "A", count: 43)
-        try settings.save(environment: .remote, localAddress: settings.localAddress, remoteAddress: "https://api.example.com", token: token)
+        try settings.save(remoteAddress: "https://api.example.com", token: token)
         let revision = settings.revision
         let session = client { _ in
             (400, Data(#"{"schema_version":1,"error":{"code":"invalid_pairing","message":"配对码无效或已过期。","retryable":false}}"#.utf8))
@@ -141,13 +140,13 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor
-    func testSelectedRemoteAddsBearerWhileLocalNeverUsesRemoteToken() async throws {
+    func testSelectedRemoteAddsBearer() async throws {
         let name = "TimeWeave.RequestTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: name)!
         defer { defaults.removePersistentDomain(forName: name) }
         let settings = AnalysisServiceSettings(defaults: defaults, tokens: MemoryAnalysisTokens())
         let token = String(repeating: "b", count: 64)
-        try settings.save(environment: .remote, localAddress: settings.localAddress, remoteAddress: "https://api.example.com", token: token)
+        try settings.save(remoteAddress: "https://api.example.com", token: token)
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StubURLProtocol.self]
         let session = URLSession(configuration: config)
@@ -159,13 +158,6 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
         let remote = try settings.makeClient(session: session)
         let answer = try await remote.analyze(question: "分析", snapshot: snapshot())
         XCTAssertEqual(answer.runID, "remote")
-        try settings.save(environment: .local, localAddress: settings.localAddress, remoteAddress: settings.remoteAddress, token: nil)
-        StubURLProtocol.set { request in
-            XCTAssertEqual(request.url?.host, "127.0.0.1")
-            XCTAssertNil(request.value(forHTTPHeaderField: "Authorization"))
-            return (200, Data(#"{"schema_version":1,"run_id":"local","answer":"本地"}"#.utf8))
-        }
-        _ = try await settings.makeClient(session: session).analyze(question: "分析", snapshot: snapshot())
     }
 
     func testClientRefusesRedirectRatherThanResendingSensitivePOST() async throws {
@@ -205,7 +197,7 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
     }
 
     func testConversationClientStreamsTurnToCompletionWithoutPolling() async throws {
-        let client = AgentClient(session: stubSession())
+        let client = AgentClient(session: stubSession(), baseURL: URL(string: "https://agent.example.com")!)
         let postCount = LockedCounter()
         let eventCount = LockedCounter()
         let pollCount = LockedCounter()
@@ -255,7 +247,7 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
     }
 
     func testConversationClientFallsBackToPollingWithoutResubmitting() async throws {
-        let client = AgentClient(session: stubSession())
+        let client = AgentClient(session: stubSession(), baseURL: URL(string: "https://agent.example.com")!)
         let postCount = LockedCounter()
         let eventCount = LockedCounter()
         let getCount = LockedCounter()
@@ -294,7 +286,7 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
     }
 
     func testConversationClientRejectsOversizedMultiLineEventAndRecoversWithGET() async throws {
-        let client = AgentClient(session: stubSession())
+        let client = AgentClient(session: stubSession(), baseURL: URL(string: "https://agent.example.com")!)
         let pollCount = LockedCounter()
         let terminal = #"{"turn_id":"turn-1","conversation_id":"conv-1","message_id":"message-stable","thread_id":"thread-turn-1","question":"继续分析","period_days":7,"status":"completed","run_id":"run-sse","answer":"不应接受的超大事件","memory_changes":[],"created_at":"2026-11-05T01:00:00Z","updated_at":"2026-11-05T01:00:01Z"}"#
         let oneMiBOfJSONWhitespace = String(repeating: "\t", count: 1024 * 1024)
@@ -320,7 +312,7 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
     }
 
     func testConversationClientRejectsMalformedTerminalTurn() async throws {
-        let client = AgentClient(session: stubSession())
+        let client = AgentClient(session: stubSession(), baseURL: URL(string: "https://agent.example.com")!)
         StubURLProtocol.set { request in
             return (200, Data(#"{"turn_id":"turn-1","conversation_id":"conv-1","message_id":"message-1","thread_id":"thread-turn-1","question":"分析","period_days":7,"status":"completed","answer":" ","created_at":"2026-11-05T01:00:00Z","updated_at":"2026-11-05T01:00:01Z"}"#.utf8))
         }
@@ -334,7 +326,7 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
     }
 
     func testQueuedInputAndSteeringReturnReceiptsWithoutOpeningAStream() async throws {
-        let client = AgentClient(session: stubSession())
+        let client = AgentClient(session: stubSession(), baseURL: URL(string: "https://agent.example.com")!)
         StubURLProtocol.set { request in
             XCTAssertEqual(request.httpMethod, "POST")
             switch request.url?.path {
@@ -359,7 +351,7 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
     }
 
     func testMemoryControlResourcesUseTypedContracts() async throws {
-        let client = AgentClient(session: stubSession())
+        let client = AgentClient(session: stubSession(), baseURL: URL(string: "https://agent.example.com")!)
         StubURLProtocol.set { request in
             switch (request.httpMethod, request.url?.path) {
             case ("GET", "/v1/memory-settings"):
