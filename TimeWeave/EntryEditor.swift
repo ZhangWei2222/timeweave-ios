@@ -1,5 +1,61 @@
 import SwiftUI
 
+struct EntryDraft: Identifiable {
+    let id = UUID()
+    let entry: TimeEntry?
+    let interval: DateInterval?
+
+    init(entry: TimeEntry) {
+        self.entry = entry
+        interval = nil
+    }
+
+    init(interval: DateInterval) {
+        entry = nil
+        self.interval = interval
+    }
+}
+
+extension View {
+    func entryEditor(draft: Binding<EntryDraft?>, date: Date) -> some View {
+        modifier(EntryEditorOverlay(draft: draft, date: date))
+    }
+}
+
+private struct EntryEditorOverlay: ViewModifier {
+    @Binding var draft: EntryDraft?
+    let date: Date
+
+    func body(content: Content) -> some View {
+        content
+            .accessibilityHidden(draft != nil)
+            .overlay {
+                if let editing = draft {
+                    ZStack(alignment: .bottom) {
+                        Color.black.opacity(0.32)
+                            .ignoresSafeArea()
+                            .accessibilityHidden(true)
+                            .transition(.opacity)
+
+                        EntryEditor(
+                            entry: editing.entry,
+                            date: date,
+                            interval: editing.interval,
+                            close: { draft = nil }
+                        )
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("entryEditorOverlay")
+                        .accessibilityAddTraits(.isModal)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    }
+                    .toolbar(.hidden, for: .navigationBar, .tabBar)
+                    .zIndex(10)
+                }
+            }
+            .animation(.spring(response: 0.36, dampingFraction: 0.88), value: draft?.id)
+    }
+}
+
 struct EntryEditor: View {
     @EnvironmentObject private var store: TimeStore
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize

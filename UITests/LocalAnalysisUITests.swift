@@ -3,6 +3,122 @@ import XCTest
 // Opt-in scheme. Use an isolated simulator.
 final class LocalAnalysisUITests: XCTestCase {
     @MainActor
+    private func openRecordedDay() -> XCUIApplication {
+        let app = openTimerEditor()
+        selectWorkCategory(in: app)
+        let note = app.textFields["entryNote"]
+        note.tap()
+        note.typeText("阅读高效能与 Swift")
+        app.buttons["finishEntryNote"].tap()
+        app.buttons["saveEntry"].tap()
+        XCTAssertTrue(app.buttons["timeEntry"].waitForExistence(timeout: 5))
+        return app
+    }
+
+    @MainActor
+    private func capture(_ app: XCUIApplication, _ name: String) {
+        let image = XCTAttachment(screenshot: app.screenshot())
+        image.name = name
+        image.lifetime = .keepAlways
+        add(image)
+    }
+
+    @MainActor
+    func testCalendarAndNoteSearchOpenOriginalEntry() {
+        let app = openRecordedDay()
+        app.buttons["recordCalendar"].tap()
+        let today = app.buttons["calendarDay\(Calendar.current.component(.day, from: Date()))"]
+        XCTAssertTrue(today.waitForExistence(timeout: 5))
+        XCTAssertEqual(today.value as? String, "有记录")
+        capture(app, "日期标记")
+        today.tap()
+        XCTAssertTrue(today.waitForNonExistence(timeout: 5))
+        app.buttons["searchRecords"].tap()
+        let search = app.textFields["recordNoteSearch"]
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("高效能\n")
+        let result = app.buttons["recordResult"]
+        XCTAssertTrue(result.waitForExistence(timeout: 5))
+        capture(app, "备注搜索")
+        let filter = app.buttons["recordCategoryFilter"]
+        filter.tap()
+        app.buttons["阅读"].tap()
+        XCTAssertTrue(result.waitForNonExistence(timeout: 5))
+        filter.tap()
+        app.buttons["工作"].tap()
+        XCTAssertTrue(result.waitForExistence(timeout: 5))
+        search.tap()
+        search.typeText("xyz")
+        XCTAssertTrue(result.waitForNonExistence(timeout: 5))
+        app.buttons["清除关键词"].tap()
+        XCTAssertTrue(result.waitForExistence(timeout: 5))
+        result.tap()
+        XCTAssertTrue(app.textFields["entryNote"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.textFields["entryNote"].value as? String, "阅读高效能与 Swift")
+        app.buttons["分类，阅读"].tap()
+        app.buttons["saveEntry"].tap()
+        XCTAssertTrue(app.buttons["saveEntry"].waitForNonExistence(timeout: 5))
+        app.tabBars.buttons["分类"].tap()
+        XCTAssertEqual(app.buttons["编辑分类，阅读"].value as? String, "1 条记录")
+    }
+
+    @MainActor
+    func testStatisticsPeriodsAndDrillDown() {
+        let app = openRecordedDay()
+        app.tabBars.buttons["统计"].tap()
+        let range = app.segmentedControls["recordPeriod"]
+        XCTAssertTrue(range.waitForExistence(timeout: 5))
+        for title in ["年", "月", "周", "天"] {
+            range.buttons[title].tap()
+            XCTAssertTrue(app.buttons["statisticsCategory_工作"].exists)
+        }
+        app.buttons["上一期"].tap()
+        XCTAssertTrue(app.buttons["statisticsCategory_工作"].waitForNonExistence(timeout: 5))
+        app.buttons["回到当前周期"].tap()
+        range.buttons["自定义"].tap()
+        app.buttons["applyRecordRange"].tap()
+        XCTAssertTrue(app.buttons["changeCustomRange"].waitForExistence(timeout: 5))
+        capture(app, "自定义统计")
+        let slice = app.buttons["statisticsSlice_工作"]
+        slice.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.02)).tap()
+        XCTAssertTrue(slice.isSelected)
+        app.buttons["statisticsAllRecords"].tap()
+        XCTAssertTrue(app.buttons["recordResult"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["changeCustomRange"].exists)
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        app.buttons["statisticsCategory_工作"].tap()
+        XCTAssertTrue(app.buttons["recordResult"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["工作"].exists)
+    }
+
+    @MainActor
+    func testDeletePromptShowsAssociatedRecordsAndResetsFilters() {
+        let app = openRecordedDay()
+        app.tabBars.buttons["分类"].tap()
+        app.buttons["删除分类，工作"].tap()
+        app.buttons["查看关联记录"].tap()
+        let record = app.buttons["recordResult"]
+        XCTAssertTrue(record.waitForExistence(timeout: 5))
+        capture(app, "分类详情")
+        app.segmentedControls["recordPeriod"].buttons["年"].tap()
+        app.buttons["上一期"].tap()
+        XCTAssertTrue(record.waitForNonExistence(timeout: 5))
+        app.buttons["删除分类"].tap()
+        XCTAssertFalse(app.buttons["确认删除"].exists)
+        app.buttons["查看关联记录"].tap()
+        XCTAssertTrue(record.waitForExistence(timeout: 5))
+        record.tap()
+        app.buttons["deleteEntry"].tap()
+        app.buttons["删除记录"].tap()
+        XCTAssertTrue(record.waitForNonExistence(timeout: 5))
+        app.buttons["删除分类"].tap()
+        app.buttons["确认删除"].tap()
+        XCTAssertTrue(app.buttons["categoryRecords-阅读"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["categoryRecords-工作"].exists)
+    }
+
+    @MainActor
     func testOnlyRemoteServiceIsOffered() {
         continueAfterFailure = false
         let app = XCUIApplication()

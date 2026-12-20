@@ -7,6 +7,9 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A50000000000000000000001 /* Core/RecordQuery.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000000000000000000002; };
+		A60000000000000000000001 /* RecordPeriodPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A60000000000000000000002; };
+		A70000000000000000000001 /* RecordListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A70000000000000000000002; };
 		A40000000000000000000001 /* AccountView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A40000000000000000000002; };
 		A30000000000000000000001 /* AnalysisServiceSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = A30000000000000000000002; };
 		F20000000000000000000001 = {isa = PBXBuildFile; fileRef = F20000000000000000000002; };
@@ -29,6 +32,9 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		A50000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/RecordQuery.swift"; sourceTree = "<group>"; };
+		A60000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "RecordPeriodPicker.swift"; sourceTree = "<group>"; };
+		A70000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "RecordListView.swift"; sourceTree = "<group>"; };
 		A40000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountView.swift; sourceTree = "<group>"; };
 		A30000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Core/AnalysisServiceSettings.swift; sourceTree = "<group>"; };
 		F20000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UITests/LocalAnalysisUITests.swift; sourceTree = SOURCE_ROOT; };
@@ -77,6 +83,9 @@
 		C1B2C3D4E5F6000000000002 /* TimeWeave */ = {
 			isa = PBXGroup;
 			children = (
+				A50000000000000000000002,
+				A60000000000000000000002,
+				A70000000000000000000002,
 				A40000000000000000000002,
 				A30000000000000000000002,
 				V20000000000000000000011,
@@ -191,6 +200,9 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A50000000000000000000001,
+				A60000000000000000000001,
+				A70000000000000000000001,
 				A40000000000000000000001,
 				A30000000000000000000001,
 				V20000000000000000000001,

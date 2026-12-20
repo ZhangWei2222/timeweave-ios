@@ -8,35 +8,31 @@ struct CategoryDraft: Identifiable {
 struct CategoriesView: View {
     @EnvironmentObject private var store: TimeStore
     @State private var draft: CategoryDraft?
+    @State private var selectedCategoryID: UUID?
+
+    private var categoryTotals: [UUID: (count: Int, seconds: TimeInterval)] {
+        store.ledger.entries.reduce(into: [:]) { totals, entry in
+            totals[entry.categoryID, default: (0, 0)].count += 1
+            totals[entry.categoryID, default: (0, 0)].seconds += entry.duration
+        }
+    }
+
     var body: some View {
+        let totals = categoryTotals
         List {
             Section {
                 ForEach(store.ledger.categories) { category in
-                    let count = store.ledger.entries.filter { $0.categoryID == category.id }.count
-                    HStack {
-                        Button { draft = CategoryDraft(category: category) } label: {
-                            HStack(spacing: 14) {
-                                Image(systemName: "tag.fill").foregroundStyle(category.color.tint)
-                                    .frame(width: 38, height: 38).background(category.color.tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(category.name)
-                                    Text("\(count) 条记录").font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Image(systemName: "pencil").foregroundStyle(.secondary)
-                            }.padding(.vertical, 4).contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("编辑分类，\(category.name)")
-                        .accessibilityValue("\(count) 条记录")
-                        DeleteCategoryButton(category: category, recordCount: count, compact: true)
-                            .buttonStyle(.borderless)
+                    let (count, seconds) = totals[category.id] ?? (0, 0)
+                    CategoryRow(category: category, count: count, seconds: seconds) {
+                        selectedCategoryID = category.id
+                    } edit: {
+                        draft = CategoryDraft(category: category)
                     }
                 }
             } footer: {
                 Text(store.ledger.categories.count == 1
                      ? "至少需要保留一个分类。"
-                     : "修改名称与颜色会同步到历史记录。删除有记录的分类时，请选择接收记录的新分类。")
+                     : "点分类查看全部关联记录。修改名称与颜色会同步到历史记录。")
             }
             Section { Button { draft = CategoryDraft(category: nil) } label: { Label("新增分类", systemImage: "plus") } }
             Section {
@@ -50,15 +46,73 @@ struct CategoriesView: View {
             }
         }
         .navigationTitle("我的分类")
+        .navigationDestination(isPresented: Binding(
+            get: { selectedCategoryID != nil },
+            set: { if !$0 { selectedCategoryID = nil } }
+        )) {
+            if let selectedCategoryID { RecordListView(categoryID: selectedCategoryID) }
+        }
         .sheet(item: $draft) { draft in CategoryEditor(category: draft.category) }
     }
 }
 
-private struct DeleteCategoryButton: View {
+private struct CategoryRow: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let category: TimeCategory
+    let count: Int
+    let seconds: TimeInterval
+    let viewRecords: () -> Void
+    let edit: () -> Void
+
+    var body: some View {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+            : AnyLayout(HStackLayout(spacing: 0))
+        layout {
+            Button(action: viewRecords) {
+                HStack(spacing: 10) {
+                    Image(systemName: "tag.fill").foregroundStyle(category.color.tint)
+                        .frame(width: 34, height: 34)
+                        .background(category.color.tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 11))
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 5) {
+                            Text(category.name)
+                            Image(systemName: "chevron.right").font(.caption2.bold()).foregroundStyle(.tertiary)
+                        }
+                        Text("\(count) 条记录 · \(durationText(seconds))")
+                            .font(.caption).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 5)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("categoryRecords-\(category.name)")
+            .accessibilityLabel("查看关联记录，\(category.name)")
+            .accessibilityValue("\(count) 条记录，\(durationText(seconds))")
+
+            HStack(spacing: 0) {
+                Button(action: edit) {
+                    Image(systemName: "pencil").foregroundStyle(.secondary)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel("编辑分类，\(category.name)")
+                .accessibilityValue("\(count) 条记录")
+                DeleteCategoryButton(category: category, recordCount: count, compact: true, onViewRecords: viewRecords)
+            }
+            .buttonStyle(.borderless)
+        }
+    }
+}
+
+struct DeleteCategoryButton: View {
     @EnvironmentObject private var store: TimeStore
     let category: TimeCategory
     let recordCount: Int
     var compact = false
+    let onViewRecords: () -> Void
     var onDelete: () -> Void = {}
     @State private var confirming = false
     @State private var error: String?
@@ -77,6 +131,7 @@ private struct DeleteCategoryButton: View {
             if recordCount == 0 {
                 Button("确认删除", role: .destructive) { delete(replacement: nil) }
             } else {
+                Button("查看关联记录", action: onViewRecords)
                 ForEach(store.ledger.categories.filter { $0.id != category.id }) { target in
                     Button("迁移到「\(target.name)」并删除原分类", role: .destructive) {
                         delete(replacement: target.id)
@@ -85,7 +140,7 @@ private struct DeleteCategoryButton: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            if recordCount > 0 { Text("请选择新分类，保留全部 \(recordCount) 条历史记录。") }
+            if recordCount > 0 { Text("该分类关联 \(recordCount) 条记录。删除分类前需将全部记录迁移到其他分类。") }
         }
         .alert("无法删除分类", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
             Button("好", role: .cancel) {}
@@ -108,6 +163,7 @@ struct CategoryEditor: View {
     @State private var name: String
     @State private var color: CategoryColor
     @State private var error: String?
+    @State private var viewingRecords = false
 
     init(category: TimeCategory?) {
         existing = category
@@ -138,7 +194,9 @@ struct CategoryEditor: View {
                 if let existing {
                     let count = store.ledger.entries.filter { $0.categoryID == existing.id }.count
                     Section {
-                        DeleteCategoryButton(category: existing, recordCount: count) { dismiss() }
+                        DeleteCategoryButton(category: existing, recordCount: count, onViewRecords: {
+                            viewingRecords = true
+                        }, onDelete: { dismiss() })
                     } footer: {
                         if store.ledger.categories.count <= 1 {
                             Text("至少需要保留一个分类。")
@@ -150,6 +208,11 @@ struct CategoryEditor: View {
             }
             .navigationTitle(existing == nil ? "新增分类" : "编辑分类")
             .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(isPresented: $viewingRecords) {
+                if let existing {
+                    RecordListView(categoryID: existing.id, showsCategoryActions: false)
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) { Button("保存") {
