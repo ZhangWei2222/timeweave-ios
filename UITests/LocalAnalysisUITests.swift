@@ -60,6 +60,77 @@ final class LocalAnalysisUITests: XCTestCase {
     }
 
     @MainActor
+    func testDraggingStartMinutesLeavesEndTimeUnchanged() throws {
+        let app = openTimerEditor()
+        let start = app.datePickers["startTimePicker"].pickerWheels
+        let end = app.datePickers["endTimePicker"].pickerWheels
+        let minutes = start.element(boundBy: 1)
+        let originalMinutes = try XCTUnwrap(minutes.value as? String).prefix(while: \.isNumber)
+        // At :00 both adjacent minute values are in the future for the current hour.
+        if originalMinutes == "00" { try setStartTimeAtLeastOneMinuteEarlier(in: app) }
+        let originalEnd = end.allElementsBoundByIndex.map { $0.value as? String }
+        XCTAssertEqual(originalEnd.count, 2)
+
+        // A coordinate drag exercises hit testing, which adjust(toPickerWheelValue:) bypasses.
+        let finger = minutes.coordinate(withNormalizedOffset: CGVector(dx: 0.65, dy: 0.5))
+        finger.press(
+            forDuration: 0.1, thenDragTo: finger.withOffset(CGVector(dx: 0, dy: 40)),
+            withVelocity: .slow, thenHoldForDuration: 0.2
+        )
+
+        XCTAssertEqual(end.allElementsBoundByIndex.map { $0.value as? String }, originalEnd)
+        let updatedMinutes = try XCTUnwrap(minutes.value as? String).prefix(while: \.isNumber)
+        XCTAssertNotEqual(updatedMinutes, originalMinutes)
+    }
+
+    @MainActor
+    func testEntryNoteStaysAboveKeyboardAndCanFinishEditing() throws {
+        let app = openTimerEditor()
+        selectWorkCategory(in: app)
+        let note = app.textFields["entryNote"]
+        let close = app.buttons["closeEntryEditor"]
+        let originalY = note.frame.minY
+        note.tap()
+        let keyboard = app.keyboards.firstMatch
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        let text = "整理会议记录\n确认下周计划"
+        note.typeText(text)
+        let screenshot = XCTAttachment(screenshot: app.screenshot())
+        screenshot.name = "EntryEditor 两行备注与键盘"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        let save = app.buttons["saveEntry"]
+        XCTAssertLessThan(note.frame.minY, originalY)
+        XCTAssertGreaterThanOrEqual(note.frame.minY, close.frame.maxY)
+        XCTAssertLessThanOrEqual(note.frame.maxY, save.frame.minY)
+        XCTAssertLessThanOrEqual(save.frame.maxY, keyboard.frame.minY)
+        XCTAssertTrue(note.isHittable)
+        let done = app.buttons["finishEntryNote"]
+        XCTAssertTrue(done.isHittable)
+        done.tap()
+        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(note.value as? String, text)
+        save.tap()
+        let entry = app.buttons["timeEntry"]
+        XCTAssertTrue(entry.waitForExistence(timeout: 5))
+        entry.tap()
+        XCTAssertTrue(note.waitForExistence(timeout: 5))
+        XCTAssertEqual(note.value as? String, text)
+    }
+
+    @MainActor
+    private func openTimerEditor() -> XCUIApplication {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments += ["--reset-ledger-for-ui-testing", "-AppleLocale", "zh_CN"]
+        app.launch()
+        app.buttons["startTimer"].tap()
+        app.buttons["stopTimer"].tap()
+        XCTAssertTrue(app.buttons["saveEntry"].waitForExistence(timeout: 5))
+        return app
+    }
+
+    @MainActor
     func testTimerStartStopOpensConfirmationAndSaves() throws {
         continueAfterFailure = false
         let app = XCUIApplication()

@@ -97,29 +97,24 @@ struct DayView: View {
         }
         .overlay {
             if let draft {
-                GeometryReader { geometry in
-                    ZStack(alignment: .bottom) {
-                        Color.black.opacity(0.32)
-                            .ignoresSafeArea()
-                            .accessibilityHidden(true)
-                            .transition(.opacity)
+                ZStack(alignment: .bottom) {
+                    Color.black.opacity(0.32)
+                        .ignoresSafeArea()
+                        .accessibilityHidden(true)
+                        .transition(.opacity)
 
-                        EntryEditor(
-                            entry: draft.entry,
-                            date: selectedDate,
-                            interval: draft.interval,
-                            close: closeEditor
-                        )
-                        .frame(height: min(geometry.size.height, 780))
-                        .background(Palette.background)
-                        .clipShape(.rect(topLeadingRadius: 28, topTrailingRadius: 28))
-                        .shadow(color: .black.opacity(0.18), radius: 24, y: -6)
-                        .accessibilityElement(children: .contain)
-                        .accessibilityIdentifier("entryEditorOverlay")
-                        .accessibilityAddTraits(.isModal)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
-                    }
+                    EntryEditor(
+                        entry: draft.entry,
+                        date: selectedDate,
+                        interval: draft.interval,
+                        close: closeEditor
+                    )
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("entryEditorOverlay")
+                    .accessibilityAddTraits(.isModal)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
+                .toolbar(.hidden, for: .navigationBar, .tabBar)
                 .zIndex(10)
             }
         }

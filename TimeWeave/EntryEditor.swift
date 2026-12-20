@@ -12,6 +12,8 @@ struct EntryEditor: View {
     @State private var error: String?
     @State private var confirmDelete = false
     @State private var showsDateControls: Bool
+    @State private var contentHeight: CGFloat?
+    @FocusState private var isNoteFocused: Bool
 
     init(entry: TimeEntry?, date: Date, interval: DateInterval? = nil, close: @escaping () -> Void) {
         existing = entry
@@ -63,36 +65,57 @@ struct EntryEditor: View {
             .padding(.top, 7)
             .padding(.bottom, 6)
 
-            VStack(spacing: 10) {
-                timeCard
-                categoryCard
-                noteCard
-                if let error {
-                    Label(error, systemImage: "exclamationmark.circle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 2)
-                        .accessibilityIdentifier("entryError")
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 10) {
+                        timeCard
+                        categoryCard
+                        noteCard.id("note")
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                        contentHeight = height
+                    }
+                }
+                .frame(maxHeight: contentHeight)
+                .scrollDismissesKeyboard(.interactively)
+                // Focus can arrive before the keyboard and its candidate bar finish resizing the panel.
+                .onGeometryChange(for: CGFloat?.self) { [isNoteFocused] geometry in
+                    isNoteFocused ? geometry.size.height : nil
+                } action: { height in
+                    if height != nil { proxy.scrollTo("note", anchor: .bottom) }
                 }
             }
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
             .background(Palette.background)
 
-            Spacer(minLength: 0)
-
-            Button(action: save) {
-                Text("确定")
-                    .font(.headline)
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-                    .background(Palette.accent, in: Capsule())
+            if let error {
+                Label(error, systemImage: "exclamationmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 18)
+                    .accessibilityIdentifier("entryError")
             }
-            .accessibilityIdentifier("saveEntry")
+
+            HStack(spacing: 16) {
+                if isNoteFocused {
+                    Button { isNoteFocused = false } label: {
+                        Text("收起键盘").frame(minHeight: 44)
+                    }
+                    .accessibilityIdentifier("finishEntryNote")
+                }
+                Button(action: save) {
+                    Text("确定")
+                        .font(.headline)
+                        .foregroundStyle(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(Palette.accent, in: Capsule())
+                }
+                .accessibilityIdentifier("saveEntry")
+            }
             .padding(.horizontal, 16)
             .padding(.top, 8)
             .padding(.bottom, 10)
@@ -106,7 +129,11 @@ struct EntryEditor: View {
                 Button("取消", role: .cancel) { }
             }
         }
-        .background(Color(uiColor: .systemBackground))
+        .background {
+            Color(uiColor: .systemBackground)
+                .clipShape(.rect(topLeadingRadius: 28, topTrailingRadius: 28))
+                .shadow(color: .black.opacity(0.18), radius: 24, y: -6)
+        }
     }
 
     private var timeCard: some View {
@@ -255,7 +282,8 @@ struct EntryEditor: View {
         VStack(alignment: .leading, spacing: 7) {
             Text("备注").font(.headline)
             TextField("这段时间做了什么？", text: $note, axis: .vertical)
-                .lineLimit(1...2)
+                .focused($isNoteFocused)
+                .lineLimit(2, reservesSpace: isNoteFocused)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 10)
                 .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
@@ -290,9 +318,10 @@ struct EntryEditor: View {
                 .labelsHidden()
                 .datePickerStyle(.wheel)
                 .accessibilityIdentifier(title == "开始" ? "startTimePicker" : "endTimePicker")
-                .frame(maxWidth: .infinity)
-                .frame(height: 92)
+                // The native wheel is wider than its column. Limit both drawing and hit testing.
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: 92, maxHeight: 92)
                 .clipped()
+                .contentShape(Rectangle())
         }
     }
 
