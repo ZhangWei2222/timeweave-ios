@@ -7,10 +7,11 @@ final class AIChatViewModelTests: XCTestCase {
         let legacy = try JSONDecoder().decode(AgentCapabilities.self, from: Data(#"{"schema_version":1,"conversations":false,"memories":false}"#.utf8))
         let client = ChatClientStub(capabilities: legacy,
                                     analysisResults: [.failure(.invalidResponse)])
-        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "https://legacy.example.com" }, defaults: isolatedDefaults()) {
+        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "https://legacy.example.com" }, defaults: isolatedDefaults()) { _ in
             try self.snapshot()
         }
         await model.load()
+        model.draft = "分析"
         model.submit()
         await waitUntil { !model.isSubmitting }
         XCTAssertTrue(model.error?.localizedDescription.contains("升级") == true)
@@ -18,48 +19,119 @@ final class AIChatViewModelTests: XCTestCase {
         XCTAssertTrue(questions.isEmpty)
     }
 
-    func testDetailedAnalysisWaitsForConsentAndBindsItToDestinationAndRecords() async throws {
+    func testDetailedAnalysisSendsOnFirstTapEvenAfterRecordsChange() async throws {
         let client = ChatClientStub(
             capabilities: AgentCapabilities(schemaVersion: 1, conversations: false, memories: false, analysisEntries: true),
-            analysisResults: [.success(AnalysisResponse(schemaVersion: 1, runID: "run-1", answer: "已分析"))]
+            analysisResults: [.success(AnalysisResponse(schemaVersion: 1, runID: "run-1", answer: "已分析")), .success(AnalysisResponse(schemaVersion: 1, runID: "run-2", answer: "下一条"))]
         )
         let selection = ChatSelection(client: client, scope: "https://one.example.com#remote")
         var ledger = TimeLedger()
         let now = ISO8601DateFormatter().date(from: "2026-10-21T10:00:00Z")!
         ledger.entries = [.init(start: now.addingTimeInterval(-3600), end: now, note: "周会", categoryID: ledger.categories[0].id)]
-        let model = AIChatViewModel(clientProvider: { selection.client }, serviceScope: { selection.scope }, defaults: isolatedDefaults()) {
+        let model = AIChatViewModel(clientProvider: { selection.client }, serviceScope: { selection.scope }, defaults: isolatedDefaults()) { _ in
             try AnalysisSnapshotBuilder.build(ledger: ledger, period: 7, now: now)
         }
         await model.load()
         model.draft = "复盘"
         model.submit()
-        XCTAssertFalse(model.isSubmitting)
-        let first = try XCTUnwrap(model.detailConfirmation)
-        XCTAssertEqual(first.entryCount, 1)
-        XCTAssertEqual(first.destination, "https://one.example.com")
-        model.detailConfirmation = nil
-        XCTAssertEqual(model.draft, "复盘")
-        let beforeApproval = await client.analysisQuestions
-        XCTAssertTrue(beforeApproval.isEmpty)
-
-        model.submit()
-        model.confirmDetails(try XCTUnwrap(model.detailConfirmation))
+        XCTAssertTrue(model.isSubmitting)
         await waitUntil { !model.isSubmitting }
-        let sent = await client.analysisQuestions
-        XCTAssertEqual(sent, ["复盘"])
+        XCTAssertEqual(model.draft, "")
         ledger.entries[0].note = "复盘会"
         model.draft = "追问"
         model.submit()
-        let stale = try XCTUnwrap(model.detailConfirmation)
-        selection.scope = "https://two.example.com#remote"
-        model.serviceConfigurationChanged()
-        await waitUntil { model.mode == .single }
-        model.confirmDetails(stale)
-        XCTAssertFalse(model.isSubmitting)
+        await waitUntil { !model.isSubmitting }
+        let sent = await client.analysisQuestions
+        XCTAssertEqual(sent, ["复盘", "追问"])
+        XCTAssertEqual(model.messages.last?.text, "下一条")
+    }
+
+    func testQuestionCanSelectWeekOrMonthAndReviewNeverUsesLiveLedger() async throws {
+        let a = try conversation(id: "a", title: "阅读")
+        var json = try JSONSerialization.jsonObject(with: JSONEncoder().encode(a)) as! [String:Any]
+        json["conversation_id"] = "report"
+        json["review_date"] = "2026-12-21"
+        let review = try JSONDecoder().decode(Conversation.self, from: JSONSerialization.data(withJSONObject: json))
+        let client = ChatClientStub(conversations: [a, review], sendResults: [.success(receipt()), .success(receipt()), .success(receipt())])
+        var periods: [AnalysisPeriod] = []
+        let defaults = isolatedDefaults()
+        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "one" }, defaults: defaults, period: .today) { period in
+            periods.append(period)
+            return try AnalysisSnapshotBuilder.build(ledger: TimeLedger(), period: period.rawValue)
+        }
+        await model.load()
+        model.draft = "和过去一周比呢？"
+        XCTAssertEqual(model.effectivePeriod, .week)
         model.submit()
-        XCTAssertEqual(model.detailConfirmation?.destination, "https://two.example.com")
-        let afterChange = await client.analysisQuestions
-        XCTAssertEqual(afterChange, ["复盘"])
+        await waitUntil { !model.isSubmitting }
+        model.draft = "那过去一个月呢？"
+        model.submit()
+        await waitUntil { !model.isSubmitting }
+        await model.selectConversation(id: review.id)
+        XCTAssertFalse(model.conversations.contains { $0.id == review.id })
+        model.draft = "好啊"
+        model.submit()
+        await waitUntil { !model.isSubmitting }
+        let ids = await client.submittedMessageIDs()
+        XCTAssertEqual(ids.count, 3)
+        XCTAssertEqual(periods, [.week, .month])
+        let restored = AIChatViewModel(clientProvider: { client }, serviceScope: { "one" }, defaults: defaults) { _ in try self.snapshot() }
+        await restored.load()
+        XCTAssertEqual(restored.currentConversation?.id, "a")
+    }
+
+    func testAutomaticPeriodKeepsManualChoiceForUnrelatedNumbersAndOrdinaryFollowUps() {
+        XCTAssertNil(AnalysisPeriod.mentioned(in: "改成 30 分钟"))
+        XCTAssertNil(AnalysisPeriod.mentioned(in: "好啊"))
+        XCTAssertNil(AnalysisPeriod.mentioned(in: "帮我做未来一个月的计划"))
+        XCTAssertNil(AnalysisPeriod.mentioned(in: "近 17 天"))
+        XCTAssertEqual(AnalysisPeriod.mentioned(in: "近 7 天的工作呢"), .week)
+        XCTAssertEqual(AnalysisPeriod.mentioned(in: "今天和最近30天比呢"), .month)
+        XCTAssertEqual(AnalysisPeriod.mentioned(in: "只看今天"), .today)
+    }
+
+    func testReloadSkipsConversationDeletedByAnotherDevice() async throws {
+        let first = try conversation(id: "first", title: "阅读")
+        let second = try conversation(id: "second", title: "会议")
+        let client = ChatClientStub(conversations: [first, second])
+        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "one" }, defaults: isolatedDefaults()) { _ in try self.snapshot() }
+        await model.load()
+        try await client.deleteConversation(id: first.id, deleteMemories: false)
+        await model.load()
+        XCTAssertEqual(model.currentConversation?.id, "second")
+        XCTAssertNil(model.error)
+    }
+
+    func testReviewDeletedFromHistoryClosesItsOpenChatWithoutDeletingOtherChats() async throws {
+        let a = try conversation(id: "manual", title: "阅读")
+        let b = try conversation(id: "history", title: "每日复盘")
+        let client = ChatClientStub(conversations: [a, b])
+        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "one" }, defaults: isolatedDefaults(),
+                                    conversationID: b.id) { _ in try self.snapshot() }
+        await model.load()
+        XCTAssertEqual(model.currentConversation?.id, b.id)
+        model.draft = "复盘草稿"
+        try await client.deleteConversation(id: b.id, deleteMemories: false)
+        await model.conversationDeleted(id: b.id)
+        XCTAssertEqual(model.currentConversation?.id, a.id)
+        XCTAssertEqual(model.draft, "")
+        XCTAssertEqual(model.conversations.map(\.id), ["manual"])
+    }
+
+    func testSwitchingTopicsDoesNotMixDrafts() async throws {
+        let a = try conversation(id: "a", title: "阅读")
+        let b = try conversation(id: "b", title: "休息")
+        let client = ChatClientStub(conversations: [a,b])
+        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "one" }, defaults: isolatedDefaults()) { _ in try self.snapshot() }
+        await model.load()
+        XCTAssertEqual(model.draft, "")
+        model.choosePeriod(.month)
+        model.draft = "改成每周三本"
+        await model.selectConversation(id: "b")
+        XCTAssertEqual(model.draft, "")
+        await model.selectConversation(id: "a")
+        XCTAssertEqual(model.draft, "改成每周三本")
+        XCTAssertEqual(model.effectivePeriod, .month)
     }
 
     func testSingleAnalysisUsesRemoteSnapshotAndRetriesOriginalQuestionWithoutClearingNewDraft() async throws {
@@ -71,7 +143,7 @@ final class AIChatViewModelTests: XCTestCase {
             ]
         )
         var snapshots = 0
-        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "https://agent.example.com" }, defaults: isolatedDefaults()) {
+        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "https://agent.example.com" }, defaults: isolatedDefaults()) { _ in
             snapshots += 1
             return try self.snapshot()
         }
@@ -80,7 +152,7 @@ final class AIChatViewModelTests: XCTestCase {
         XCTAssertEqual(model.mode, .single)
         XCTAssertNil(model.currentConversation)
         XCTAssertFalse(model.supportsMemories)
-        XCTAssertTrue(model.canSubmit)
+        XCTAssertFalse(model.canSubmit)
         model.draft = " 分析近七天 "
         model.submit()
         XCTAssertFalse(model.canSubmit)
@@ -104,10 +176,11 @@ final class AIChatViewModelTests: XCTestCase {
     func testSingleResponseIsDiscardedWhenServiceChanges() async throws {
         let single = ChatClientStub(capabilities: AgentCapabilities(schemaVersion: 1, conversations: false, memories: false, analysisEntries: true))
         let selection = ChatSelection(client: single, scope: "https://one.example.com")
-        let model = AIChatViewModel(clientProvider: { selection.client }, serviceScope: { selection.scope }, defaults: isolatedDefaults()) {
+        let model = AIChatViewModel(clientProvider: { selection.client }, serviceScope: { selection.scope }, defaults: isolatedDefaults()) { _ in
             try self.snapshot()
         }
         await model.load()
+        model.draft = "分析"
         model.submit()
         await single.waitForAnalysis()
 
@@ -136,7 +209,7 @@ final class AIChatViewModelTests: XCTestCase {
                 capabilities: AgentCapabilities(schemaVersion: 2, conversations: false, memories: false, analysisEntries: true),
                 capabilitiesError: error == .invalidResponse ? nil : error
             )
-            let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "https://agent.example.com" }, defaults: isolatedDefaults()) { try self.snapshot() }
+            let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "https://agent.example.com" }, defaults: isolatedDefaults()) { _ in try self.snapshot() }
             await model.load()
             XCTAssertEqual(model.mode, .loading)
             XCTAssertEqual(model.error, error)
@@ -149,7 +222,7 @@ final class AIChatViewModelTests: XCTestCase {
         let latest = try conversation(id: "conv-latest", title: "最近对话")
         let older = try conversation(id: "conv-old", title: "旧对话")
         let client = ChatClientStub(conversations: [latest, older])
-        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "https://agent.example.com" }, defaults: defaults) { try self.snapshot() }
+        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "https://agent.example.com" }, defaults: defaults) { _ in try self.snapshot() }
 
         await model.load()
 
@@ -159,7 +232,7 @@ final class AIChatViewModelTests: XCTestCase {
         let persisted = defaults.dictionaryRepresentation().values.compactMap { $0 as? String }
         XCTAssertTrue(persisted.contains("conv-latest"))
 
-        let second = AIChatViewModel(clientProvider: { client }, serviceScope: { "https://agent.example.com" }, defaults: defaults) { try self.snapshot() }
+        let second = AIChatViewModel(clientProvider: { client }, serviceScope: { "https://agent.example.com" }, defaults: defaults) { _ in try self.snapshot() }
         await second.load()
         let requestedID = await client.lastRequestedConversationID()
         XCTAssertEqual(requestedID, "conv-latest")
@@ -177,7 +250,7 @@ final class AIChatViewModelTests: XCTestCase {
             .success(receipt())
         ], refreshedConversation: completedConversation)
         var snapshots = 0
-        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "local" }, defaults: defaults) {
+        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "local" }, defaults: defaults) { _ in
             snapshots += 1
             return try self.snapshot()
         }
@@ -200,9 +273,10 @@ final class AIChatViewModelTests: XCTestCase {
         let base = try conversation(id: "conv-1", title: "对话")
         let refreshed = try conversation(id: "conv-1", title: "分析", revision: 2)
         let client = ChatClientStub(conversations: [base], sendResults: [.success(receipt(revision: 2))], refreshedConversation: refreshed)
-        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "https://agent.example.com" }, defaults: isolatedDefaults()) { try self.snapshot() }
+        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "https://agent.example.com" }, defaults: isolatedDefaults()) { _ in try self.snapshot() }
         await model.load()
         await client.failNextRefresh()
+        model.draft = "测试"
         model.submit()
         await waitUntil { !model.isSubmitting && model.error != nil }
         XCTAssertEqual(model.error, .transport(.timedOut))
@@ -223,7 +297,7 @@ final class AIChatViewModelTests: XCTestCase {
         let delayed = DelayedChatClient(conversation: localConversation)
         let remote = ChatClientStub(conversations: [remoteConversation], sendResults: [.success(receipt())], refreshedConversation: remoteConversation)
         let selection = ChatSelection(client: delayed, scope: "local")
-        let model = AIChatViewModel(clientProvider: { selection.client }, serviceScope: { selection.scope }, defaults: defaults) { try self.snapshot() }
+        let model = AIChatViewModel(clientProvider: { selection.client }, serviceScope: { selection.scope }, defaults: defaults) { _ in try self.snapshot() }
         await model.load()
         model.draft = "旧问题"
         model.submit()
@@ -249,7 +323,7 @@ final class AIChatViewModelTests: XCTestCase {
             #"{"id":"b1","turn_id":"turn-b","role":"assistant","text":"B 的内容","created_at":"2026-11-05T01:00:00Z"}"#
         ])
         let client = SwitchingChatClient(conversations: [first, second])
-        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "local" }, defaults: isolatedDefaults()) { try self.snapshot() }
+        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "local" }, defaults: isolatedDefaults()) { _ in try self.snapshot() }
         await model.load()
         model.draft = "A 的问题"
         model.submit()
@@ -265,7 +339,7 @@ final class AIChatViewModelTests: XCTestCase {
 
     func testNewDraftSurvivesDelayedReceipt() async throws {
         let client = DelayedChatClient(conversation: try conversation(id: "conv-1", title: "分析"))
-        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "local" }, defaults: isolatedDefaults()) { try self.snapshot() }
+        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "local" }, defaults: isolatedDefaults()) { _ in try self.snapshot() }
         await model.load()
         model.draft = "B"
         model.submit()
@@ -284,7 +358,7 @@ final class AIChatViewModelTests: XCTestCase {
         let today = try turn(status: "queued", id: "b", periodDays: 1)
         let initial = try conversation(id: "conv-1", title: "分析", turns: [active, today], activeTurnID: "a")
         let client = ChatClientStub(conversations: [initial])
-        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "local" }, defaults: isolatedDefaults()) {
+        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "local" }, defaults: isolatedDefaults()) { _ in
             try AnalysisSnapshotBuilder.build(ledger: TimeLedger(), period: 1)
         }
         await model.load()
@@ -309,7 +383,7 @@ final class AIChatViewModelTests: XCTestCase {
             .success(receipt(turnID: "b", disposition: .queued, revision: 2)),
             .success(receipt(turnID: "c", disposition: .queued, revision: 3))
         ])
-        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "local" }, defaults: isolatedDefaults()) { try self.snapshot() }
+        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "local" }, defaults: isolatedDefaults()) { _ in try self.snapshot() }
 
         await model.load()
         XCTAssertTrue(model.isObserving)
@@ -365,7 +439,7 @@ final class AIChatViewModelTests: XCTestCase {
         ])
         let completed = try turn(status: "completed", answer: "恢复后的答案", runID: "run-active")
         let client = ChatClientStub(conversations: [active], refreshedConversation: completedConversation, resumeResults: [.success(completed)])
-        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "local" }, defaults: isolatedDefaults()) { try self.snapshot() }
+        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "local" }, defaults: isolatedDefaults()) { _ in try self.snapshot() }
 
         await model.load()
         await waitUntil { !model.isObserving && model.messages.last?.text == "恢复后的答案" }
@@ -378,7 +452,7 @@ final class AIChatViewModelTests: XCTestCase {
         let proposed = try memory(id: "memory-1", status: "proposed")
         let active = try memory(id: "memory-1", status: "active")
         let client = ChatClientStub(conversations: [try conversation(id: "conv-1", title: "对话")], memories: [proposed], confirmedMemory: active)
-        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "local" }, defaults: isolatedDefaults()) { try self.snapshot() }
+        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "local" }, defaults: isolatedDefaults()) { _ in try self.snapshot() }
         await model.load()
         XCTAssertEqual(model.memories.first?.status, .proposed)
 
@@ -518,10 +592,11 @@ private actor ChatClientStub: AgentConversing, AgentAnalyzing {
         }
         requestedConversationID = id
         if let refreshedConversation, id == refreshedConversation.id, submitted || !resumedIDs.isEmpty { return refreshedConversation }
-        return conversations.first { $0.id == id }!
+        guard let item = conversations.first(where: { $0.id == id }) else { throw AgentClientError.invalidResponse }
+        return item
     }
     func deleteConversation(id: String, deleteMemories: Bool) async throws { conversations.removeAll { $0.id == id } }
-    func submitMessage(conversationID: String, messageID: String, question: String, periodDays: Int, snapshot: AnalysisSnapshot) async throws -> ConversationInputReceipt {
+    func submitMessage(conversationID: String, messageID: String, question: String, periodDays: Int, snapshot: AnalysisSnapshot?) async throws -> ConversationInputReceipt {
         messageIDs.append(messageID)
         submitted = true
         return try sendResults.removeFirst().get()
@@ -595,7 +670,7 @@ private actor DelayedChatClient: AgentConversing, AgentAnalyzing {
     func createConversation() async throws -> Conversation { conversation }
     func getConversation(id: String) async throws -> Conversation { conversation }
     func deleteConversation(id: String, deleteMemories: Bool) async throws {}
-    func submitMessage(conversationID: String, messageID: String, question: String, periodDays: Int, snapshot: AnalysisSnapshot) async throws -> ConversationInputReceipt {
+    func submitMessage(conversationID: String, messageID: String, question: String, periodDays: Int, snapshot: AnalysisSnapshot?) async throws -> ConversationInputReceipt {
         submitted = true
         return try await withCheckedThrowingContinuation { continuation = $0 }
     }
@@ -625,7 +700,7 @@ private actor SwitchingChatClient: AgentConversing, AgentAnalyzing {
     func createConversation() async throws -> Conversation { conversations[0] }
     func getConversation(id: String) async throws -> Conversation { conversations.first { $0.id == id }! }
     func deleteConversation(id: String, deleteMemories: Bool) async throws {}
-    func submitMessage(conversationID: String, messageID: String, question: String, periodDays: Int, snapshot: AnalysisSnapshot) async throws -> ConversationInputReceipt {
+    func submitMessage(conversationID: String, messageID: String, question: String, periodDays: Int, snapshot: AnalysisSnapshot?) async throws -> ConversationInputReceipt {
         submitted = true
         return try await withCheckedThrowingContinuation { continuation = $0 }
     }
@@ -644,3 +719,8 @@ private actor SwitchingChatClient: AgentConversing, AgentAnalyzing {
     func finish(with receipt: ConversationInputReceipt) { continuation?.resume(returning: receipt); continuation = nil }
 }
 
+
+private extension AgentConversing {
+    func searchConversations(query: String) async throws -> [ConversationSummary] { throw AgentClientError.invalidResponse }
+    func updateConversation(id: String, title: String?, pinned: Bool?) async throws -> Conversation { throw AgentClientError.invalidResponse }
+}

@@ -70,14 +70,18 @@ struct AgentCapabilities: Codable, Equatable, Sendable {
     let conversations: Bool
     let memories: Bool
     let analysisEntries: Bool?
-    enum CodingKeys: String, CodingKey { case schemaVersion = "schema_version", conversations, memories, analysisEntries = "analysis_entries" }
+    var dailyReviews: Bool? = nil
+    var conversationManagement: Bool? = nil
+    enum CodingKeys: String, CodingKey { case schemaVersion = "schema_version", conversations, memories, analysisEntries = "analysis_entries", dailyReviews = "daily_reviews", conversationManagement = "conversation_management" }
 }
 
 struct ConversationSummary: Codable, Equatable, Identifiable, Sendable {
     let id: String
     let title: String
     let updatedAt: String
-    enum CodingKeys: String, CodingKey { case id = "conversation_id", title, updatedAt = "updated_at" }
+    var pinned: Bool? = nil
+    var reviewDate: String? = nil
+    enum CodingKeys: String, CodingKey { case id = "conversation_id", title, updatedAt = "updated_at", pinned, reviewDate = "review_date" }
 }
 
 enum ChatMessageRole: String, Codable, Equatable, Sendable { case user, assistant }
@@ -187,6 +191,8 @@ struct ConversationTurn: Codable, Equatable, Identifiable, Sendable {
 
 struct Conversation: Codable, Equatable, Identifiable, Sendable {
     let id: String
+    let pinned: Bool
+    let reviewDate: String?
     let principalID: String
     let title: String
     let revision: UInt64
@@ -198,6 +204,7 @@ struct Conversation: Codable, Equatable, Identifiable, Sendable {
     let updatedAt: String
 
     enum CodingKeys: String, CodingKey {
+        case pinned, reviewDate = "review_date"
         case id = "conversation_id", principalID = "principal_id", title, revision, messages, turns
         case activeTurnID = "active_turn_id", queueBlockedByTurnID = "queue_blocked_by_turn_id"
         case createdAt = "created_at", updatedAt = "updated_at"
@@ -206,6 +213,8 @@ struct Conversation: Codable, Equatable, Identifiable, Sendable {
     init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         id = try values.decode(String.self, forKey: .id)
+        pinned = try values.decodeIfPresent(Bool.self, forKey: .pinned) ?? false
+        reviewDate = try values.decodeIfPresent(String.self, forKey: .reviewDate)
         principalID = try values.decode(String.self, forKey: .principalID)
         title = try values.decode(String.self, forKey: .title)
         revision = try values.decode(UInt64.self, forKey: .revision)
@@ -249,10 +258,12 @@ protocol AgentAnalyzing: Sendable {
 protocol AgentConversing: Sendable {
     func capabilities() async throws -> AgentCapabilities
     func listConversations() async throws -> [ConversationSummary]
+    func searchConversations(query: String) async throws -> [ConversationSummary]
+    func updateConversation(id: String, title: String?, pinned: Bool?) async throws -> Conversation
     func createConversation() async throws -> Conversation
     func getConversation(id: String) async throws -> Conversation
     func deleteConversation(id: String, deleteMemories: Bool) async throws
-    func submitMessage(conversationID: String, messageID: String, question: String, periodDays: Int, snapshot: AnalysisSnapshot) async throws -> ConversationInputReceipt
+    func submitMessage(conversationID: String, messageID: String, question: String, periodDays: Int, snapshot: AnalysisSnapshot?) async throws -> ConversationInputReceipt
     func steerQueuedTurn(conversationID: String, messageID: String, expectedTurnID: String) async throws -> ConversationInputReceipt
     func observeTurn(conversationID: String, turnID: String) async throws -> ConversationTurn
     func cancelTurn(conversationID: String, turnID: String) async throws -> ConversationTurn
@@ -363,11 +374,61 @@ struct AgentClient: AgentAnalyzing, AgentConversing {
         return result.access_token
     }
 
+    func dailyReviewSettings() async throws -> DailyReviewSettings {
+        try requireRemoteService()
+        return try await getJSON(path: ["v1", "daily-review"], as: DailyReviewSettings.self)
+    }
+
+    func saveDailyReviewSettings(_ value: DailyReviewSettings) async throws -> DailyReviewSettings {
+        try requireRemoteService()
+        return try await requestJSON(path: ["v1", "daily-review"], method: "PUT", body: JSONEncoder().encode(value),
+                                     expectedStatus: [200], as: DailyReviewSettings.self)
+    }
+
+    func dailyReviewHistory() async throws -> [DailyReview] {
+        struct Result: Decodable { let reviews: [DailyReview] }
+        try requireRemoteService()
+        return try await getJSON(path: ["v1", "daily-review", "history"], as: Result.self).reviews
+    }
+
+    func runDailyReview(_ settings: DailyReviewSettings) async throws -> DailyReview {
+        struct Request: Encodable {
+            let expected_settings: DailyReviewSettings
+            let timezone: String
+        }
+        try requireRemoteService()
+        return try await requestJSON(path: ["v1", "daily-review", "run"], method: "POST",
+                                     body: JSONEncoder().encode(Request(expected_settings: settings, timezone: TimeZone.current.identifier)),
+                                     expectedStatus: [200], as: DailyReview.self)
+    }
+
+    private struct ConversationList: Decodable {
+        let schemaVersion: Int
+        let conversations: [ConversationSummary]
+        enum CodingKeys: String, CodingKey { case schemaVersion = "schema_version", conversations }
+    }
+
     func listConversations() async throws -> [ConversationSummary] {
-        struct Result: Decodable { let schemaVersion: Int; let conversations: [ConversationSummary]; enum CodingKeys: String, CodingKey { case schemaVersion = "schema_version", conversations } }
-        let result = try await getJSON(path: ["v1", "conversations"], as: Result.self)
+        let result = try await getJSON(path: ["v1", "conversations"], as: ConversationList.self)
         guard result.schemaVersion == 1 else { throw AgentClientError.invalidResponse }
         return result.conversations
+    }
+
+    func searchConversations(query: String) async throws -> [ConversationSummary] {
+        let result = try await requestJSON(path: ["v1", "conversation-search"], method: "POST",
+                                           body: JSONEncoder().encode(["query": query]),
+                                           expectedStatus: [200], as: ConversationList.self)
+        guard result.schemaVersion == 1 else { throw AgentClientError.invalidResponse }
+        return result.conversations
+    }
+
+    func updateConversation(id: String, title: String?, pinned: Bool?) async throws -> Conversation {
+        struct Patch: Encodable { let title: String?; let pinned: Bool? }
+        let updated = try await requestJSON(path: ["v1", "conversations", id], method: "PATCH",
+                                            body: JSONEncoder().encode(Patch(title: title, pinned: pinned)),
+                                            expectedStatus: [200], as: Conversation.self)
+        guard updated.id == id else { throw AgentClientError.invalidResponse }
+        return updated
     }
 
     func createConversation() async throws -> Conversation {
@@ -385,13 +446,13 @@ struct AgentClient: AgentAnalyzing, AgentConversing {
         try await requestEmpty(url: components.url!, method: "DELETE", expectedStatus: [204])
     }
 
-    func submitMessage(conversationID: String, messageID: String, question: String, periodDays: Int, snapshot: AnalysisSnapshot) async throws -> ConversationInputReceipt {
+    func submitMessage(conversationID: String, messageID: String, question: String, periodDays: Int, snapshot: AnalysisSnapshot?) async throws -> ConversationInputReceipt {
         struct Request: Encodable {
             let schemaVersion = 1
             let messageID: String
             let question: String
             let periodDays: Int
-            let snapshot: AnalysisSnapshot
+            let snapshot: AnalysisSnapshot?
             enum CodingKeys: String, CodingKey { case schemaVersion = "schema_version", messageID = "message_id", question, periodDays = "period_days", snapshot }
         }
         let body = try JSONEncoder().encode(Request(messageID: messageID, question: question, periodDays: periodDays, snapshot: snapshot))

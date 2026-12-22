@@ -18,12 +18,15 @@ private struct LedgerTabs: View {
     @Environment(\.scenePhase) private var phase
     @ObservedObject var service: AnalysisServiceSettings
     @Binding var tab: Int
+    @EnvironmentObject private var notifications: ReviewNotifications
+    @StateObject private var reviews: DailyReviewCenter
     @StateObject private var store: TimeStore
     @State private var signOutError: String?
 
     init(service: AnalysisServiceSettings, tab: Binding<Int>) {
         self.service = service
         _tab = tab
+        _reviews = StateObject(wrappedValue: DailyReviewCenter(service: service))
         _store = StateObject(wrappedValue: TimeStore(service: service))
     }
 
@@ -53,11 +56,33 @@ private struct LedgerTabs: View {
                         .tabItem { Label("账号", systemImage: "person.crop.circle") }.tag(3)
                         .badge(store.conflict != nil || store.syncError != nil || store.canImportLocal ? 1 : 0)
                 }
+                .sheet(item: $notifications.target) { target in
+                    NavigationStack {
+                        DailyReviewNoticeView(target: target)
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button("完成") { notifications.target = nil }
+                                }
+                            }
+                    }
+                }
                 .environmentObject(store)
+                .environmentObject(reviews)
+                .task(id: reviews.wantsReminder ? reviews.settings : nil) {
+                    await ReviewNotifications.update(for: reviews)
+                }
+                .task(id: phase) {
+                    if phase == .active, tab != 1, reviews.wantsReminder { await reviews.refresh() }
+                }
                 .task(id: service.revision) { await store.synchronize() }
                 .onChange(of: phase) { value in
                     if value == .active { Task { await store.synchronize() } }
                 }
+            }
+        }
+        .onDisappear {
+            if let scope = reviews.scope, scope != service.ledgerScope {
+                ReviewNotifications.cancel(scope)
             }
         }
     }

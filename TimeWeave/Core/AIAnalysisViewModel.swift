@@ -77,10 +77,26 @@ enum AIChatMode: Equatable, Sendable {
 
 @MainActor
 final class AIChatViewModel: ObservableObject {
-    @Published var draft = "分析这段时间的分配，指出最值得先关注的一点。" {
-        didSet { if draft != oldValue { draftRevision &+= 1 } }
+    @Published var draft = "" {
+        didSet { if draft != oldValue { draftRevision &+= 1; manualPeriod = nil } }
     }
-    @Published var detailConfirmation: DetailConfirmation?
+    @Published private(set) var period: AnalysisPeriod
+    @Published private var manualPeriod: AnalysisPeriod?
+    @Published private(set) var supportsManagement = false
+    private let initialPeriod: AnalysisPeriod
+    private var initialConversationID: String?
+    private var drafts: [String: (text: String, period: AnalysisPeriod)] = [:]
+
+    var effectivePeriod: AnalysisPeriod {
+        if currentConversation?.reviewDate != nil { return .today }
+        return manualPeriod ?? AnalysisPeriod.mentioned(in: draft) ?? period
+    }
+
+    func choosePeriod(_ selection: AnalysisPeriod) {
+        period = selection
+        manualPeriod = selection
+    }
+
     @Published private(set) var mode: AIChatMode = .loading
     @Published private(set) var conversations: [ConversationSummary] = []
     @Published private(set) var currentConversation: Conversation?
@@ -94,30 +110,18 @@ final class AIChatViewModel: ObservableObject {
     @Published private var isSwitchingConversation = false
     @Published private(set) var error: AgentClientError?
 
-    fileprivate struct PendingSubmission {
+    private struct PendingSubmission {
         let question: String
         let messageID: String
+        let period: AnalysisPeriod
     }
 
-    struct DetailConfirmation: Identifiable {
-        fileprivate let scope: String
-        fileprivate let generation: UUID
-        fileprivate let snapshot: AnalysisSnapshot
-        fileprivate let submission: PendingSubmission
-        fileprivate let draftRevision: UInt64?
-        var id: String { submission.messageID }
-        var destination: String { String(scope.prefix { $0 != "#" }) }
-        var entryCount: Int { snapshot.entries.count }
-    }
-
-    // Permission lasts only for identical data on this page and service/account.
-    private var approvedDetails: (scope: String, snapshot: AnalysisSnapshot)?
     private var supportsDetails = false
 
     private let clientProvider: @MainActor () throws -> any AgentConversing & AgentAnalyzing
     private let serviceScope: @MainActor () -> String
     private let defaults: UserDefaults
-    private let snapshotBuilder: @MainActor () throws -> AnalysisSnapshot
+    private let snapshotBuilder: @MainActor (AnalysisPeriod) throws -> AnalysisSnapshot
     private var pendingSubmission: PendingSubmission?
     private var submissionTask: Task<Void, Never>?
     private var observationTask: Task<Void, Never>?
@@ -129,10 +133,14 @@ final class AIChatViewModel: ObservableObject {
     init(clientProvider: @escaping @MainActor () throws -> any AgentConversing & AgentAnalyzing,
          serviceScope: @escaping @MainActor () -> String,
          defaults: UserDefaults = .standard,
-         snapshotBuilder: @escaping @MainActor () throws -> AnalysisSnapshot) {
+         period: AnalysisPeriod = .today, conversationID: String? = nil,
+         snapshotBuilder: @escaping @MainActor (AnalysisPeriod) throws -> AnalysisSnapshot) {
         self.clientProvider = clientProvider
         self.serviceScope = serviceScope
         self.defaults = defaults
+        self.initialPeriod = period
+        self.period = period
+        self.initialConversationID = conversationID
         self.snapshotBuilder = snapshotBuilder
     }
 
@@ -174,6 +182,10 @@ final class AIChatViewModel: ObservableObject {
             guard generation == expectedGeneration, !Task.isCancelled else { return }
             guard capabilities.schemaVersion == 1 else { throw AgentClientError.invalidResponse }
             supportsDetails = capabilities.analysisEntries == true
+            supportsManagement = capabilities.conversationManagement == true
+            if initialConversationID != nil && !capabilities.conversations {
+                throw AgentClientError.configuration("服务暂不支持复盘对话，请升级后重试。")
+            }
             guard capabilities.conversations else {
                 if currentConversation != nil { resetServiceState() }
                 mode = .single
@@ -184,7 +196,10 @@ final class AIChatViewModel: ObservableObject {
             let summaries = try await client.listConversations()
             guard generation == expectedGeneration, !Task.isCancelled else { return }
             let selected: Conversation
-            if let selectedID = selectedConversationID(from: summaries) {
+            let openID = currentConversation.flatMap { item in
+                item.reviewDate != nil || summaries.contains(where: { $0.id == item.id }) ? item.id : nil
+            }
+            if let selectedID = initialConversationID ?? openID ?? selectedConversationID(from: summaries) {
                 selected = try await client.getConversation(id: selectedID)
             } else {
                 selected = try await client.createConversation()
@@ -193,6 +208,7 @@ final class AIChatViewModel: ObservableObject {
             let loadedPreferences = capabilities.memories ? try await client.memoryPreferences() : MemoryPreferences(proactiveEnabled: false)
             guard generation == expectedGeneration, !Task.isCancelled else { return }
             mode = .chat
+            initialConversationID = nil
             conversations = summaries
             supportsMemories = capabilities.memories
             memories = loadedMemories
@@ -209,8 +225,8 @@ final class AIChatViewModel: ObservableObject {
     func submit() {
         guard canSubmit else { return }
         let question = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let submission = pendingSubmission.flatMap { $0.question == question ? $0 : nil }
-            ?? PendingSubmission(question: question, messageID: UUID().uuidString.lowercased())
+        let submission = pendingSubmission.flatMap { $0.question == question && $0.period == effectivePeriod ? $0 : nil }
+            ?? PendingSubmission(question: question, messageID: UUID().uuidString.lowercased(), period: effectivePeriod)
         submit(submission, clearingDraftAt: draftRevision)
     }
 
@@ -219,30 +235,15 @@ final class AIChatViewModel: ObservableObject {
             error = .configuration("当前服务暂不支持记录明细和备注，请升级 SelfWeave 服务后重新进入分析页。")
             return
         }
-        let snapshot: AnalysisSnapshot
-        do { snapshot = try snapshotBuilder() }
+        let snapshot: AnalysisSnapshot?
+        do {
+            snapshot = currentConversation?.reviewDate == nil ? try snapshotBuilder(submission.period) : nil
+        }
         catch {
             self.error = .server(code: "snapshot_invalid", message: "无法生成统计快照，请检查本地记录。", retryable: false, runID: nil)
             return
         }
 
-        let scope = serviceScope()
-        if !snapshot.entries.isEmpty && (approvedDetails?.scope != scope || approvedDetails?.snapshot != snapshot) {
-            detailConfirmation = DetailConfirmation(scope: scope, generation: generation, snapshot: snapshot,
-                                                    submission: submission, draftRevision: submittedDraftRevision)
-            return
-        }
-        send(submission, snapshot: snapshot, clearingDraftAt: submittedDraftRevision)
-    }
-
-    func confirmDetails(_ confirmation: DetailConfirmation) {
-        guard confirmation.generation == generation, confirmation.scope == serviceScope(), readyToSubmit else { return }
-        detailConfirmation = nil
-        approvedDetails = (confirmation.scope, confirmation.snapshot)
-        send(confirmation.submission, snapshot: confirmation.snapshot, clearingDraftAt: confirmation.draftRevision)
-    }
-
-    private func send(_ submission: PendingSubmission, snapshot: AnalysisSnapshot, clearingDraftAt submittedDraftRevision: UInt64?) {
         let conversationID = currentConversation?.id
         let client: any AgentConversing & AgentAnalyzing
         do { client = try clientProvider() }
@@ -256,10 +257,10 @@ final class AIChatViewModel: ObservableObject {
             do {
                 if let conversationID {
                     let receipt = try await client.submitMessage(conversationID: conversationID, messageID: submission.messageID,
-                                                                question: submission.question, periodDays: snapshot.days.count, snapshot: snapshot)
+                                                                question: submission.question, periodDays: snapshot?.days.count ?? 1, snapshot: snapshot)
                     guard self.generation == expectedGeneration, !Task.isCancelled else { return }
                     self.minimumRevision = max(self.minimumRevision, receipt.conversationRevision)
-                } else {
+                } else if let snapshot {
                     let result = try await client.analyze(question: submission.question, snapshot: snapshot)
                     guard self.generation == expectedGeneration, !Task.isCancelled else { return }
                     let now = Date().ISO8601Format()
@@ -269,7 +270,10 @@ final class AIChatViewModel: ObservableObject {
                     ]
                 }
                 self.pendingSubmission = nil
-                if self.draftRevision == submittedDraftRevision { self.draft = "" }
+                if self.draftRevision == submittedDraftRevision {
+                    self.period = submission.period
+                    self.draft = ""
+                }
                 self.finishSubmitting()
                 if let conversationID {
                     await self.refreshAndObserve(client: client, conversationID: conversationID, expectedGeneration: expectedGeneration)
@@ -311,7 +315,7 @@ final class AIChatViewModel: ObservableObject {
         }
         guard let conversationID = currentConversation?.id else { return }
         if let blockedTurn, blockedTurn.status == .paused, blockedTurn.retryable == true {
-            submit(PendingSubmission(question: blockedTurn.question, messageID: blockedTurn.messageID), clearingDraftAt: nil)
+            submit(PendingSubmission(question: blockedTurn.question, messageID: blockedTurn.messageID, period: AnalysisPeriod(rawValue: blockedTurn.periodDays) ?? period), clearingDraftAt: nil)
             return
         }
         let expectedGeneration = generation
@@ -324,8 +328,6 @@ final class AIChatViewModel: ObservableObject {
 
     func cancelPolling() {
         generation = UUID()
-        detailConfirmation = nil
-        approvedDetails = nil
         submissionTask?.cancel()
         finishSubmitting()
         observationTask?.cancel()
@@ -347,6 +349,12 @@ final class AIChatViewModel: ObservableObject {
         pendingSubmission = nil
         minimumRevision = 0
         mode = .loading
+        initialConversationID = nil
+        drafts.removeAll()
+        draft = ""
+        manualPeriod = nil
+        period = initialPeriod
+        supportsManagement = false
         conversations = []
         currentConversation = nil
         messages = []
@@ -389,31 +397,50 @@ final class AIChatViewModel: ObservableObject {
         } catch { guard generation == expectedGeneration else { return }; self.error = normalized(error) }
     }
 
-    func deleteCurrentConversation(deleteMemories: Bool = false) async {
-        guard mode == .chat, let id = currentConversation?.id else { return }
+    func search(_ query: String) async throws -> [ConversationSummary] {
+        if !supportsManagement {
+            return conversations.filter { $0.title.localizedCaseInsensitiveContains(query) }
+        }
+        let original = generation
+        let result = try await clientProvider().searchConversations(query: query)
+        guard generation == original, !Task.isCancelled else { throw CancellationError() }
+        return result
+    }
+
+    func updateConversation(id: String, title: String? = nil, pinned: Bool? = nil) async throws {
+        let original = generation
+        let item = try await clientProvider().updateConversation(id: id, title: title, pinned: pinned)
+        guard generation == original, !Task.isCancelled else { throw CancellationError() }
+        if currentConversation?.id == id {
+            guard item.revision >= minimumRevision else { return }
+            applyConversation(item)
+        } else if let index = conversations.firstIndex(where: { $0.id == id }) {
+            conversations[index] = item.summary
+        }
+    }
+
+    func deleteConversation(id: String) async throws {
+        let original = generation
+        let client = try clientProvider()
+        try await client.deleteConversation(id: id, deleteMemories: false)
+        guard generation == original else { return }
+        await conversationDeleted(id: id)
+    }
+
+    func conversationDeleted(id: String) async {
+        conversations.removeAll { $0.id == id }
+        drafts[id] = nil
+        guard currentConversation?.id == id else { return }
         cancelPolling()
-        isSwitchingConversation = true
-        let expectedGeneration = generation
-        defer { if generation == expectedGeneration { isSwitchingConversation = false } }
-        do {
-            let client = try clientProvider()
-            try await client.deleteConversation(id: id, deleteMemories: deleteMemories)
-            guard generation == expectedGeneration else { return }
-            let remaining = try await client.listConversations()
-            guard generation == expectedGeneration else { return }
-            conversations = remaining
-            if let next = remaining.first {
-                let selected = try await client.getConversation(id: next.id)
-                guard generation == expectedGeneration else { return }
-                activateConversation(selected, client: client)
-            } else {
-                let created = try await client.createConversation()
-                guard generation == expectedGeneration else { return }
-                activateConversation(created, client: client)
-            }
-            pendingSubmission = nil
-            error = nil
-        } catch { guard generation == expectedGeneration else { return }; self.error = normalized(error) }
+        currentConversation = nil
+        minimumRevision = 0
+        messages = []
+        pendingSubmission = nil
+        draft = ""
+        manualPeriod = nil
+        period = initialPeriod
+        mode = .loading
+        await load()
     }
 
     func confirmMemory(id: String) async {
@@ -477,13 +504,20 @@ final class AIChatViewModel: ObservableObject {
 
     private func activateConversation(_ conversation: Conversation, client: any AgentConversing) {
         if currentConversation?.id != conversation.id {
+            if let previous = currentConversation {
+                drafts[previous.id] = (draft, effectivePeriod)
+                let saved = drafts[conversation.id]
+                draft = saved?.text ?? ""
+                period = saved?.period ?? conversation.turns.last.flatMap { AnalysisPeriod(rawValue: $0.periodDays) } ?? initialPeriod
+                manualPeriod = saved?.period
+            }
             pendingSubmission = nil
             minimumRevision = 0
         }
         if conversation.revision >= minimumRevision {
             applyConversation(conversation)
         }
-        persistSelection(conversation.id)
+        if conversation.reviewDate == nil { persistSelection(conversation.id) }
         startObservingIfNeeded(client: client)
     }
 
@@ -491,11 +525,9 @@ final class AIChatViewModel: ObservableObject {
         minimumRevision = conversation.revision
         currentConversation = conversation
         messages = conversation.messages
-        let summary = ConversationSummary(id: conversation.id, title: conversation.title, updatedAt: conversation.updatedAt)
-        if let index = conversations.firstIndex(where: { $0.id == summary.id }) {
-            conversations[index] = summary
-        } else {
-            conversations.insert(summary, at: 0)
+        conversations.removeAll { $0.id == conversation.id }
+        if conversation.belongsInChatHistory {
+            conversations.insert(conversation.summary, at: 0)
         }
     }
 
@@ -569,7 +601,7 @@ final class AIChatViewModel: ObservableObject {
     private func selectedConversationID(from summaries: [ConversationSummary]) -> String? {
         let saved = defaults.string(forKey: selectionKey())
         if let saved, summaries.contains(where: { $0.id == saved }) { return saved }
-        return summaries.first?.id
+        return summaries.first(where: { $0.reviewDate == nil })?.id
     }
 
     private func persistSelection(_ id: String) { defaults.set(id, forKey: selectionKey()) }

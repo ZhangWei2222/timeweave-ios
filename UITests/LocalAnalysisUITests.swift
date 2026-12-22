@@ -119,7 +119,7 @@ final class LocalAnalysisUITests: XCTestCase {
     }
 
     @MainActor
-    func testAnalysisShowsSelectedPeriodAndNoteDisclosureBeforeSending() {
+    func testAssistantShowsRangeWithoutRecurringDisclosure() {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments.append("--reset-ledger-for-ui-testing")
@@ -131,15 +131,26 @@ final class LocalAnalysisUITests: XCTestCase {
             XCTAssertTrue(link.waitForExistence(timeout: 5))
             if !link.isHittable { app.swipeUp() }
             link.tap()
-            let selected = app.staticTexts["analysisPeriod"]
+            let selected = app.buttons["analysisPeriod"]
             XCTAssertTrue(selected.waitForExistence(timeout: 5))
             XCTAssertEqual(selected.label, period)
-            let disclosure = app.staticTexts["analysisDisclosure"]
-            XCTAssertTrue(disclosure.isHittable)
-            XCTAssertTrue(disclosure.label.contains("完整备注"))
-            XCTAssertTrue(disclosure.label.contains("远端 AI"))
+            XCTAssertFalse(app.staticTexts["analysisDisclosure"].exists)
+            XCTAssertFalse(app.buttons["sendAnalysisMessage"].isEnabled)
             app.navigationBars.buttons.element(boundBy: 0).tap()
         }
+    }
+
+    @MainActor
+    func testPluginsExplainAccountRequirement() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments.append("--reset-ledger-for-ui-testing")
+        app.launch()
+        app.tabBars.buttons["统计"].tap()
+        app.buttons["statisticsPlugins"].tap()
+        XCTAssertTrue(app.navigationBars["插件"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["账号与同步"].exists)
+        capture(app, "每日复盘插件")
     }
 
     @MainActor
@@ -150,7 +161,11 @@ final class LocalAnalysisUITests: XCTestCase {
         app.launch()
         app.tabBars.buttons["统计"].tap()
         app.buttons["AI 分析近 7 天"].tap()
-        XCTAssertTrue(app.staticTexts["当前服务：远端"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["analysisConversations"].waitForExistence(timeout: 5))
+        app.buttons["analysisConversations"].tap()
+        XCTAssertTrue(app.buttons["sidebarPlugins"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["复盘历史"].exists)
+        capture(app, "助手侧边栏")
         app.buttons["analysisServiceSettings"].tap()
         XCTAssertTrue(app.textFields["remoteServiceAddress"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["scanRemotePairingCode"].exists)
@@ -355,7 +370,8 @@ final class LocalAnalysisUITests: XCTestCase {
         XCTAssertTrue(app.textFields["analysisComposer"].exists)
         XCTAssertTrue(app.buttons["sendAnalysisMessage"].exists)
         XCTAssertTrue(app.buttons["newAnalysisConversation"].waitForExistence(timeout: 10))
-        XCTAssertTrue(app.buttons["analysisMemories"].exists)
+        XCTAssertFalse(app.buttons["sendAnalysisMessage"].isEnabled)
+        app.buttons["quickAnalysis"].tap()
         app.buttons["sendAnalysisMessage"].tap()
         XCTAssertTrue(app.otherElements["assistantMessage"].waitForExistence(timeout: 40), app.debugDescription)
         XCTAssertFalse(app.staticTexts["暂时无法分析"].exists)
@@ -380,12 +396,11 @@ final class LocalAnalysisUITests: XCTestCase {
         XCTAssertNotEqual(savedDuration.label, "不足 1 分钟")
         app.tabBars.buttons["统计"].tap()
         app.buttons["AI 分析近 7 天"].tap()
+        app.buttons["newAnalysisConversation"].tap()
+        XCTAssertTrue(app.buttons["quickAnalysis"].waitForExistence(timeout: 5))
+        app.buttons["quickAnalysis"].tap()
         app.buttons["sendAnalysisMessage"].tap()
-        XCTAssertTrue(app.alerts.buttons["取消"].waitForExistence(timeout: 5))
-        app.alerts.buttons["取消"].tap()
-        XCTAssertTrue(app.buttons["sendAnalysisMessage"].isEnabled)
-        app.buttons["sendAnalysisMessage"].tap()
-        app.alerts.buttons["确认发送"].tap()
+        XCTAssertFalse(app.alerts.buttons["确认发送"].exists)
         XCTAssertTrue(app.otherElements["assistantMessage"].waitForExistence(timeout: 40), app.debugDescription)
         let recorded = XCTAttachment(screenshot: app.screenshot())
         recorded.lifetime = .keepAlways

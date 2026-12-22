@@ -61,7 +61,7 @@ struct AccountView: View {
                         Button("仅退出这台设备", role: .destructive) { confirmation = .leaveOffline }
                     }
                 } footer: {
-                    Text("退出后将显示未归属账号的本机账本。已配对设备保留原配对凭证。")
+                    Text("退出后将显示未归属账号的本机账本。已配对设备保留原配对凭证。服务器上的每日复盘将继续执行，停用请前往插件。")
                 }
             } else {
                 signInSection
@@ -133,7 +133,7 @@ struct AccountView: View {
                 if registering {
                     Text("首次注册需先配对。用户名为 3–32 位英文字母、数字、下划线或短横线，密码为 10–128 个字符。")
                 }
-                Text("登录后，分类、记录及备注自动同步至 \(service.remoteAddress)。现有本机数据需另行确认导入。AI 分析会在你确认后发送所选时段的明细和完整备注。")
+                Text("登录后，分类、记录及备注自动同步至 \(service.remoteAddress)。现有本机数据需另行确认导入。向 AI 提问会直接发送所选时段的明细和完整备注。")
             }
         }
     }
@@ -155,7 +155,7 @@ struct AccountView: View {
             }
             Button("立即同步") { Task { await store.synchronize() } }.disabled(store.isSyncing)
         } header: { Text("云端账本") } footer: {
-            Text("自动同步分类、时间记录及备注。正在进行的计时只保存在当前设备。")
+            Text("自动同步分类、时间记录及备注。正在进行的计时只保存在当前设备。手动向 AI 提问时会直接发送所选时段的明细和完整备注。每日复盘是否包含备注可在插件中设置。")
         }
     }
 

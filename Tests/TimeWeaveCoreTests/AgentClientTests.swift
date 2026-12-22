@@ -528,6 +528,67 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
         try await client.clearMemories()
     }
 
+    func testSearchPatchAndReviewFollowUpDoNotLeakSearchOrLiveLedger() async throws {
+        let client = AgentClient(session: stubSession(), baseURL: URL(string: "https://agent.example.com")!, accessToken: String(repeating:"x", count: 32))
+        StubURLProtocol.set { request in
+            XCTAssertNil(request.url?.query)
+            let input = try JSONSerialization.jsonObject(with: requestBodyData(request)) as! [String:Any]
+            switch (request.httpMethod, request.url?.path) {
+            case ("POST", "/v1/conversation-search"):
+                XCTAssertEqual(input["query"] as? String,"阅读")
+                return (200,Data(#"{"schema_version":1,"conversations":[{"conversation_id":"a","title":"阅读","pinned":true,"review_date":"2026-12-21","updated_at":"2026-12-21T16:00:00Z"}]}"#.utf8))
+            case ("PATCH", "/v1/conversations/a"):
+                XCTAssertEqual(input["pinned"] as? Bool,false)
+                XCTAssertNil(input["title"])
+                return (200,Data(#"{"conversation_id":"a","principal_id":"remote","title":"阅读","pinned":false,"review_date":"2026-12-21","revision":2,"created_at":"c","updated_at":"u"}"#.utf8))
+            case ("POST", "/v1/conversations/a/inputs"):
+                XCTAssertNil(input["snapshot"])
+                XCTAssertEqual(input["question"] as? String, "好啊")
+                return (202,Data(#"{"schema_version":1,"message_id":"m","disposition":"started","turn_id":"t","conversation_revision":4}"#.utf8))
+            default: XCTFail("unexpected route"); return (404, Data())
+            }
+        }
+        let hits = try await client.searchConversations(query: "阅读")
+        XCTAssertEqual(hits.first?.pinned,true)
+        let changed = try await client.updateConversation(id: "a", title: nil, pinned: false)
+        XCTAssertEqual(changed.reviewDate, "2026-12-21")
+        XCTAssertFalse(changed.pinned)
+        _ = try await client.submitMessage(conversationID: "a", messageID: "m", question: "好啊", periodDays: 1, snapshot: nil)
+    }
+
+    func testReviewPluginAPI() async throws {
+        let client = AgentClient(session: stubSession(), baseURL: URL(string: "https://agent.example.com")!, accessToken: String(repeating:"x", count: 32))
+        StubURLProtocol.set { request in
+            let report = #"{"date":"2026-12-21","conversation_id":"report","summary":"阅读","status":"completed","total_minutes":55}"#
+            switch (request.httpMethod, request.url?.path) {
+            case ("GET","/v1/daily-review"):
+                return (200, Data(#"{"enabled":false,"hour":23,"minute":0,"timezone":"Asia/Shanghai","include_notes":false}"#.utf8))
+            case ("PUT","/v1/daily-review"):
+                let data = try requestBodyData(request)
+                let input = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+                XCTAssertEqual(input["include_notes"] as? Bool,true)
+                return (200,data)
+            case ("POST","/v1/daily-review/run"):
+                let input = try JSONSerialization.jsonObject(with: requestBodyData(request)) as! [String: Any]
+                let expected = input["expected_settings"] as? [String: Any]
+                XCTAssertEqual(expected?["include_notes"] as? Bool, true)
+                XCTAssertEqual(input["timezone"] as? String, TimeZone.current.identifier)
+                return (200,Data(report.utf8))
+            case ("GET","/v1/daily-review/history"): return (200,Data("{\"reviews\":[\(report)]}".utf8))
+            default: XCTFail("unexpected route"); return (404,Data())
+            }
+        }
+        var settings = try await client.dailyReviewSettings()
+        XCTAssertFalse(settings.includeNotes)
+        settings.includeNotes = true
+        let saved = try await client.saveDailyReviewSettings(settings)
+        XCTAssertEqual(saved,settings)
+        let report = try await client.runDailyReview(saved)
+        let history = try await client.dailyReviewHistory()
+        XCTAssertEqual(report.totalMinutes,55)
+        XCTAssertEqual(history,[report])
+    }
+
     private func stubSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StubURLProtocol.self]

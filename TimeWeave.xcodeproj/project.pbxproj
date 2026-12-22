@@ -18,6 +18,10 @@
 		V20000000000000000000003 = {isa = PBXBuildFile; fileRef = V20000000000000000000013; };
 		V20000000000000000000004 = {isa = PBXBuildFile; fileRef = V20000000000000000000014; };
 		V20000000000000000000005 = {isa = PBXBuildFile; fileRef = V20000000000000000000015; };
+		D70000000000000000000003 = {isa = PBXBuildFile; fileRef = D70000000000000000000013; };
+		D70000000000000000000002 = {isa = PBXBuildFile; fileRef = D70000000000000000000012; };
+		D70000000000000000000001 = {isa = PBXBuildFile; fileRef = D70000000000000000000011; };
+		D70000000000000000000000 = {isa = PBXBuildFile; fileRef = D70000000000000000000010; };
 		A1B2C3D4E5F6000000000001 /* TimeWeaveApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1B2C3D4E5F6000000000001 /* TimeWeaveApp.swift */; };
 		A1B2C3D4E5F6000000000002 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1B2C3D4E5F6000000000002 /* ContentView.swift */; };
 		A1B2C3D4E5F600000000000A = {isa = PBXBuildFile; fileRef = B1B2C3D4E5F600000000000A; };
@@ -44,6 +48,10 @@
 		V20000000000000000000013 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/AgentClient.swift"; sourceTree = "<group>"; };
 		V20000000000000000000014 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/AIAnalysisViewModel.swift"; sourceTree = "<group>"; };
 		V20000000000000000000015 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIAnalysisView.swift; sourceTree = "<group>"; };
+		D70000000000000000000013 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/ChatPresentation.swift"; sourceTree = "<group>"; };
+		D70000000000000000000012 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ChatSidebar.swift"; sourceTree = "<group>"; };
+		D70000000000000000000011 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DailyReviewView.swift"; sourceTree = "<group>"; };
+		D70000000000000000000010 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/DailyReview.swift"; sourceTree = "<group>"; };
 		B1B2C3D4E5F6000000000001 /* TimeWeaveApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TimeWeaveApp.swift; sourceTree = "<group>"; };
 		B1B2C3D4E5F6000000000002 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		B1B2C3D4E5F6000000000003 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -93,6 +101,10 @@
 				V20000000000000000000013,
 				V20000000000000000000014,
 				V20000000000000000000015,
+				D70000000000000000000013,
+				D70000000000000000000012,
+				D70000000000000000000011,
+				D70000000000000000000010,
 				B1B2C3D4E5F6000000000001 /* TimeWeaveApp.swift */,
 				B1B2C3D4E5F6000000000002 /* ContentView.swift */,
 				B1B2C3D4E5F6000000000012,
@@ -210,6 +222,10 @@
 				V20000000000000000000003,
 				V20000000000000000000004,
 				V20000000000000000000005,
+				D70000000000000000000003,
+				D70000000000000000000002,
+				D70000000000000000000001,
+				D70000000000000000000000,
 				A1B2C3D4E5F6000000000001 /* TimeWeaveApp.swift in Sources */,
 				A1B2C3D4E5F6000000000002 /* ContentView.swift in Sources */,
 				A1B2C3D4E5F6000000000012,

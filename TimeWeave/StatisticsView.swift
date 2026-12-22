@@ -10,6 +10,7 @@ struct StatisticsView: View {
         TimelineView(.periodic(from: .now, by: 60)) { context in
             ScrollView {
                 VStack(spacing: 16) {
+                    DailyReviewBanner()
                     RecordPeriodPicker(period: $period, allowsAll: false)
                     if let interval = period.interval() {
                         let summary = PeriodDistribution(ledger: store.ledger, interval: interval, now: context.date)
@@ -20,7 +21,7 @@ struct StatisticsView: View {
                         }
                     }
                     Card {
-                        Label("AI 时间分析", systemImage: "sparkles")
+                        Label("AI 助手", systemImage: "sparkles")
                             .font(.headline)
                             .accessibilityAddTraits(.isHeader)
                         ViewThatFits(in: .horizontal) {
@@ -34,11 +35,16 @@ struct StatisticsView: View {
             .background(Palette.background)
         }
         .navigationTitle("时间统计")
+        .modifier(WatchReviews())
         .navigationDestination(for: UUID.self) { id in
             RecordListView(period: period, categoryID: id)
         }
         .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
+            ToolbarItemGroup(placement: .navigationBarTrailing) {
+                NavigationLink { DailyReviewSettingsView() } label: {
+                    Label("插件", systemImage: "puzzlepiece.extension")
+                }
+                .accessibilityIdentifier("statisticsPlugins")
                 NavigationLink { RecordListView(period: period) } label: {
                     Label("搜索备注", systemImage: "magnifyingglass")
                 }

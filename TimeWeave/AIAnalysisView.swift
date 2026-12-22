@@ -6,155 +6,203 @@ import VisionKit
 struct AIAnalysisView: View {
     @StateObject private var model: AIChatViewModel
     @ObservedObject private var service: AnalysisServiceSettings
-    @State private var showingServiceSettings = false
-    @State private var showingMemories = false
-    @State private var confirmingConversationDeletion = false
-    let period: AnalysisPeriod
+    @EnvironmentObject private var reviews: DailyReviewCenter
+    @EnvironmentObject private var store: TimeStore
+    @State private var destination: ChatDestination?
+    @State private var sidebarOpen = false
+    @FocusState private var composing: Bool
 
-    init(period: AnalysisPeriod, store: TimeStore, service: AnalysisServiceSettings) {
-        self.period = period
+    init(period: AnalysisPeriod, store: TimeStore, service: AnalysisServiceSettings, conversationID: String? = nil) {
         self.service = service
         _model = StateObject(wrappedValue: AIChatViewModel(
             clientProvider: { try service.makeClient() },
-            serviceScope: { service.remoteAddress + "#" + (service.accountID ?? "remote") }
-        ) { try AnalysisSnapshotBuilder.build(ledger: store.ledger, period: period.rawValue) })
+            serviceScope: { service.remoteAddress + "#" + (service.accountID ?? "remote") },
+            period: period, conversationID: conversationID
+        ) { range in try AnalysisSnapshotBuilder.build(ledger: store.ledger, period: range.rawValue) })
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            serviceHeader
-            Divider()
-            timeline
-            Divider()
-            composer
+        ZStack(alignment: .leading) {
+            VStack(spacing: 0) {
+                timeline
+                Divider()
+                composer
+            }
+            .background(Palette.background)
+            .accessibilityHidden(sidebarOpen)
+            if sidebarOpen {
+                Color.black.opacity(0.26).ignoresSafeArea().onTapGesture { closeSidebar() }
+                    .transition(.opacity)
+                GeometryReader { proxy in
+                    ChatSidebar(model: model, dismiss: closeSidebar) { page in
+                        closeSidebar()
+                        destination = page
+                    }
+                    .frame(width: min(360, proxy.size.width * 0.87))
+                    .accessibilityAction(.escape, closeSidebar)
+                    .simultaneousGesture(DragGesture(minimumDistance: 30).onEnded { value in
+                        if value.translation.width < -65 && abs(value.translation.height) < 50 { closeSidebar() }
+                    })
+                }.transition(.move(edge: .leading))
+            }
         }
-        .background(Palette.background)
-        .navigationTitle("AI 时间分析")
+        .navigationTitle(model.currentConversation.flatMap { $0.title == "新对话" ? nil : $0.title } ?? "AI 助手")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(sidebarOpen ? .hidden : .visible, for: .navigationBar, .tabBar)
         .toolbar {
+            ToolbarItem(placement: .navigationBarLeading) {
+                Button {
+                    composing = false
+                    withAnimation(.easeOut(duration: 0.2)) { sidebarOpen.toggle() }
+                } label: {
+                    Label("对话与设置", systemImage: "sidebar.left")
+                }.accessibilityIdentifier("analysisConversations")
+            }
             if model.mode == .chat {
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button { Task { await model.newConversation() } } label: {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        closeSidebar()
+                        Task { await model.newConversation() }
+                    } label: {
                         Label("新对话", systemImage: "square.and.pencil")
                     }.accessibilityIdentifier("newAnalysisConversation")
                 }
-                ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    conversationMenu
-                    if model.supportsMemories {
-                        Button { showingMemories = true } label: {
-                            Label("AI 对我的了解", systemImage: "brain.head.profile")
-                        }.accessibilityIdentifier("analysisMemories")
+            }
+        }
+        .sheet(item: $destination) { page in
+            switch page {
+            case .memories: MemoryManagementView(model: model)
+            case .settings where service.username == nil: AnalysisServiceSettingsView(service: service)
+            default:
+                NavigationStack {
+                    Group {
+                        switch page {
+                        case .plugins: DailyReviewSettingsView()
+                        case .history: DailyReviewHistoryView()
+                        default: AccountView()
+                        }
+                    }.toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("完成") { destination = nil }
+                        }
                     }
                 }
             }
-            ToolbarItem(placement: .navigationBarTrailing) {
-                Button { showingServiceSettings = true } label: {
-                    Label("服务设置", systemImage: "gearshape")
-                }.accessibilityIdentifier("analysisServiceSettings")
-            }
-        }
-        .sheet(isPresented: $showingServiceSettings) {
-            if service.username == nil {
-                AnalysisServiceSettingsView(service: service)
-            } else {
-                NavigationStack {
-                    AccountView()
-                        .toolbar {
-                            ToolbarItem(placement: .cancellationAction) {
-                                Button("完成") { showingServiceSettings = false }
-                            }
-                        }
-                }
-            }
-        }
-        .sheet(isPresented: $showingMemories) {
-            MemoryManagementView(model: model)
-        }
-        .alert(item: $model.detailConfirmation) { confirmation in
-            Alert(
-                title: Text("将\(period.title)的记录发给远端 AI？"),
-                message: Text("将向 \(confirmation.destination) 及其模型服务发送问题、汇总和 \(confirmation.entryCount) 条记录的起止时间、分类与完整备注。对话服务会保存这些数据。在本页追问时，相同记录不再重复确认。"),
-                primaryButton: .default(Text("确认发送")) { model.confirmDetails(confirmation) },
-                secondaryButton: .cancel(Text("取消"))
-            )
-        }
-        .confirmationDialog("删除当前对话？", isPresented: $confirmingConversationDeletion, titleVisibility: .visible) {
-            Button("删除对话", role: .destructive) { Task { await model.deleteCurrentConversation() } }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("对话记录会从当前分析服务删除；已经确认的长期记忆默认保留。")
         }
         .task { await model.load() }
-        .onChange(of: service.revision) { _ in model.serviceConfigurationChanged() }
+        .onChange(of: service.revision) { _ in
+            sidebarOpen = false
+            model.serviceConfigurationChanged()
+        }
+        .onChange(of: model.currentConversation) { item in
+            if let item, item.reviewDate != nil, item.turns.first?.status == .completed { reviews.markRead(item.id) }
+        }
+        .onChange(of: reviews.deletedConversationID) { id in
+            if let id { Task { await model.conversationDeleted(id: id) } }
+        }
         .onDisappear { model.cancelPolling() }
     }
 
-    private var serviceHeader: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack {
-                Text("当前服务：远端").font(.subheadline.weight(.semibold))
-                Spacer()
-                Text(period.title)
-                    .font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                    .accessibilityIdentifier("analysisPeriod")
-            }
-            Text(service.remoteAddress).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-        }
-        .padding(.horizontal, 16).padding(.vertical, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
+    private func closeSidebar() {
+        withAnimation(.easeOut(duration: 0.2)) { sidebarOpen = false }
     }
 
-    private var analysisInProgress: Bool {
-        model.isObserving || (model.mode == .single && model.isSubmitting)
+    private var welcome: some View {
+        VStack(spacing: 12) {
+            Image(systemName: "sparkles").font(.largeTitle).foregroundStyle(Palette.accent)
+            Text("今天想聊些什么？").font(.title3.bold())
+            if let snapshot = try? AnalysisSnapshotBuilder.build(ledger: store.ledger, period: 1) {
+                Text("今天已记录 " + durationText(TimeInterval(snapshot.totalMinutes) * 60))
+                    .font(.subheadline).foregroundStyle(.secondary)
+            }
+            if model.mode == .single {
+                Text("当前服务只支持单次分析，每次提问独立处理。").font(.footnote).foregroundStyle(.secondary)
+            }
+            if let latest = reviews.history.first, latest.status == "completed" {
+                Button {
+                    Task { await model.selectConversation(id: latest.id) }
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "moon.stars.fill")
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(latest.date + " · 每日复盘").font(.subheadline.bold())
+                            Text(ChatFormatting.answer(latest.summary)).lineLimit(2).font(.footnote).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.caption)
+                    }.padding(16).background(Palette.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 16))
+                }
+            }
+            suggestion("分析这段时间的分配，指出最值得先关注的一点。", label: "分析这段时间的分配", id: "quickAnalysis")
+            suggestion("最近一周的时间分配有什么变化？", label: "最近一周有什么变化？", id: "quickWeek")
+            suggestion("结合我的时间记录，帮我安排明天。", label: "帮我安排明天", id: "quickPlan")
+        }
+        .padding(.top, 24)
     }
+
+    private func suggestion(_ question: String, label: String, id: String) -> some View {
+        Button {
+            model.draft = question
+        } label: {
+            HStack {
+                Text(label).foregroundStyle(.primary)
+                Spacer()
+                Image(systemName: "arrow.up.left").foregroundStyle(Palette.accent)
+            }.padding(16).background(Palette.card, in: RoundedRectangle(cornerRadius: 14))
+        }.buttonStyle(.plain).accessibilityIdentifier(id)
+    }
+
+    private var analysisInProgress: Bool { model.isObserving || model.isSubmitting }
 
     private var timeline: some View {
-        ScrollView {
-            LazyVStack(spacing: 12) {
-                if model.messages.isEmpty && model.error == nil && model.blockedTurnError == nil && !analysisInProgress {
-                    VStack(spacing: 10) {
-                        Image(systemName: "sparkles")
-                            .font(.largeTitle)
-                            .foregroundStyle(Palette.accent)
-                        Text("开始一段分析").font(.headline)
-                        Text(model.mode == .single ? "当前远端提供单轮分析，每次提问独立处理。" : "可以追问上一轮，也可以明确说“记住……”保存稳定目标。")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 12) {
+                    if model.messages.isEmpty && model.error == nil && model.blockedTurnError == nil && !analysisInProgress {
+                        if model.mode == .loading { ProgressView().padding() } else { welcome }
                     }
-                        .padding(.top, 48)
-                }
-                ForEach(model.messages) { message in
-                    messageBubble(message)
-                }
-                if analysisInProgress {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                        Text("Agent 正在分析…").font(.subheadline).foregroundStyle(.secondary)
-                        Spacer()
+                    ForEach(model.messages) { message in
+                        messageBubble(message)
                     }
-                    .padding(12).background(Palette.card).clipShape(RoundedRectangle(cornerRadius: 14))
-                    .accessibilityIdentifier("analysisPending")
-                }
-                if let error = model.error ?? model.blockedTurnError {
-                    Card {
-                        Label("暂时无法分析", systemImage: "exclamationmark.triangle").font(.headline)
-                        Text(error.localizedDescription).font(.subheadline)
-                        if model.mode == .loading {
-                            Button("重试") { Task { await model.load() } }
-                        } else if error.retryable, model.error == nil, let turn = model.blockedTurn,
-                                  let original = AnalysisPeriod(rawValue: turn.periodDays), original != period {
-                            Text("请回到「\(original.title)」重试上一条消息。").font(.subheadline)
-                        } else if error.retryable {
-                            Button("重试", action: model.retry).disabled(model.isSubmitting)
+                    if analysisInProgress {
+                        if let item = model.currentConversation, let active = item.activeTurnID,
+                           let turn = item.turns.first(where: { $0.id == active }),
+                           item.reviewDate == nil || turn.id != item.turns.first?.id {
+                            HStack {
+                                Spacer(minLength: 48)
+                                Text(turn.question).padding(12).background(Palette.accent.opacity(0.15), in: RoundedRectangle(cornerRadius: 14))
+                            }
                         }
-                    }.accessibilityIdentifier("analysisError")
+                        HStack {
+                            ProgressView()
+                            Text("正在思考…").font(.subheadline).foregroundStyle(.secondary)
+                            Spacer()
+                        }.padding(12).accessibilityIdentifier("analysisPending")
+                    }
+                    if let error = model.error ?? model.blockedTurnError {
+                        Card {
+                            Label("暂时无法分析", systemImage: "exclamationmark.triangle").font(.headline)
+                            Text(error.localizedDescription).font(.subheadline)
+                            if model.mode == .loading {
+                                Button("重试") { Task { await model.load() } }
+                                Button("服务设置") { destination = .settings }
+                            } else if error.retryable {
+                                Button("重试", action: model.retry).disabled(model.isSubmitting)
+                            }
+                        }.accessibilityIdentifier("analysisError")
+                    }
+                    Color.clear.frame(height: 1).id("chat-bottom")
                 }
+                .padding(16)
             }
-            .padding(16)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .accessibilityIdentifier("analysisTimeline")
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: model.messages.last?.id) { _ in proxy.scrollTo("chat-bottom", anchor: .bottom) }
+            .onChange(of: analysisInProgress) { _ in proxy.scrollTo("chat-bottom", anchor: .bottom) }
+            .onChange(of: composing) { typing in
+                if typing && !model.messages.isEmpty { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+            }
+            .accessibilityIdentifier("analysisTimeline")
+        }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func messageBubble(_ message: ChatMessage) -> some View {
@@ -163,10 +211,9 @@ struct AIAnalysisView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text(message.role == .user ? "你" : "TimeWeave")
                     .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                Text(message.text).textSelection(.enabled)
+                Text(message.role == .assistant ? ChatFormatting.answer(message.text) : AttributedString(message.text))
+                    .lineSpacing(3).textSelection(.enabled)
                 if message.role == .assistant {
-                    Text("基于该轮提交时的已记录时间；未记录不代表没有发生。")
-                        .font(.caption2).foregroundStyle(.secondary)
                     if let changes = model.currentConversation?.turns.first(where: { $0.id == message.turnID })?.memoryChanges {
                         ForEach(changes) { change in
                             Label(change.status == .active ? "已记住：\(change.text)" : "待你确认：\(change.text)",
@@ -213,48 +260,47 @@ struct AIAnalysisView: View {
                 }
                 .frame(maxHeight: 160)
             }
-            TextField(model.mode == .single ? "输入要独立分析的问题" : "继续追问，或说“记住……”", text: $model.draft, axis: .vertical)
-                .lineLimit(2...6).textFieldStyle(.roundedBorder)
-                .disabled(model.mode == .loading)
-                .accessibilityIdentifier("analysisComposer")
-            HStack {
-                Text("提问时，远端 AI 会收到\(period.title)的统计和记录明细，包括起止时间、分类和完整备注。")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityIdentifier("analysisDisclosure")
-                Button(action: model.submit) {
-                    Label(model.isSubmitting ? "发送中" : "发送", systemImage: "arrow.up.circle.fill")
+            TextField(model.mode == .single ? "输入要独立分析的问题" : "有什么想聊的…", text: $model.draft, axis: .vertical)
+                .lineLimit(1...6).focused($composing).padding(.horizontal, 6).padding(.vertical, 8)
+                .disabled(model.mode == .loading).accessibilityIdentifier(model.currentConversation?.reviewDate == nil ? "analysisComposer" : "reviewComposer")
+            HStack(spacing: 14) {
+                if let date = model.currentConversation?.reviewDate {
+                    Label(date + " 复盘", systemImage: "moon.stars").font(.subheadline)
+                } else {
+                    Menu {
+                        ForEach(AnalysisPeriod.allCases, id: \.self) { selection in
+                            Button { model.choosePeriod(selection) } label: {
+                                if selection == model.effectivePeriod {
+                                    Label(selection.title, systemImage: "checkmark")
+                                } else { Text(selection.title) }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "calendar")
+                            Text(model.effectivePeriod.title)
+                            Image(systemName: "chevron.down").font(.caption2.bold())
+                        }.font(.subheadline.weight(.medium))
+                    }
+                    .accessibilityLabel(model.effectivePeriod.title).accessibilityIdentifier("analysisPeriod")
                 }
-                .buttonStyle(.borderedProminent).disabled(!model.canSubmit)
-                .fixedSize()
-                .accessibilityIdentifier("sendAnalysisMessage")
+                Button { destination = .plugins } label: { Label("插件", systemImage: "puzzlepiece.extension").labelStyle(.iconOnly) }
+                    .accessibilityIdentifier("composerPlugins")
+                Spacer()
+                Button {
+                    composing = false
+                    model.submit()
+                } label: {
+                    Label(model.isSubmitting ? "发送中" : "发送", systemImage: "arrow.up")
+                }
+                .buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
+                .disabled(!model.canSubmit).fixedSize().accessibilityIdentifier(model.currentConversation?.reviewDate == nil ? "sendAnalysisMessage" : "sendReviewMessage")
             }
             if model.draft.unicodeScalars.count > 500 {
                 Text("问题最多 500 字。请精简后再试。").font(.caption).foregroundStyle(.red)
             }
         }
-        .padding(12).background(Palette.card)
-    }
-
-    private var conversationMenu: some View {
-        Menu {
-            ForEach(model.conversations) { conversation in
-                Button {
-                    Task { await model.selectConversation(id: conversation.id) }
-                } label: {
-                    if conversation.id == model.currentConversation?.id {
-                        Label(conversation.title, systemImage: "checkmark")
-                    } else {
-                        Text(conversation.title)
-                    }
-                }
-            }
-            Divider()
-            Button("删除当前对话", role: .destructive) { confirmingConversationDeletion = true }
-        } label: {
-            Label("对话", systemImage: "bubble.left.and.bubble.right")
-        }
-        .accessibilityIdentifier("analysisConversations")
+        .padding(.horizontal, 16).padding(.vertical, 10).background(Palette.card)
     }
 }
 
@@ -377,7 +423,7 @@ struct AnalysisServiceSettingsView: View {
                         Button("删除已保存的远端令牌", role: .destructive) { confirmingDelete = true }
                     }
                 } header: { Text("远端服务") } footer: {
-                    Text("已有用户名请从底部「账号」登录。首次注册请先扫码配对。配对凭证仅保存在本机钥匙串。")
+                    Text("手动提问会将问题、所选范围的统计、起止时间、分类和完整备注直接发送到此服务及其模型。多轮对话由服务端保存。每日复盘的备注开关在插件中单独设置。首次注册请先扫码配对。")
                 }
                 if pairingInProgress { ProgressView("正在配对…") }
                 if let error { Section { Text(error).foregroundStyle(.red).accessibilityIdentifier("serviceSettingsError") } }
