@@ -72,7 +72,9 @@ struct AgentCapabilities: Codable, Equatable, Sendable {
     let analysisEntries: Bool?
     var dailyReviews: Bool? = nil
     var conversationManagement: Bool? = nil
-    enum CodingKeys: String, CodingKey { case schemaVersion = "schema_version", conversations, memories, analysisEntries = "analysis_entries", dailyReviews = "daily_reviews", conversationManagement = "conversation_management" }
+    var assistantChat: Bool? = nil
+    var webSearch: Bool? = nil
+    enum CodingKeys: String, CodingKey { case schemaVersion = "schema_version", conversations, memories, analysisEntries = "analysis_entries", dailyReviews = "daily_reviews", conversationManagement = "conversation_management", assistantChat = "assistant_chat", webSearch = "web_search" }
 }
 
 struct ConversationSummary: Codable, Equatable, Identifiable, Sendable {
@@ -81,7 +83,8 @@ struct ConversationSummary: Codable, Equatable, Identifiable, Sendable {
     let updatedAt: String
     var pinned: Bool? = nil
     var reviewDate: String? = nil
-    enum CodingKeys: String, CodingKey { case id = "conversation_id", title, updatedAt = "updated_at", pinned, reviewDate = "review_date" }
+    var assistantChat: Bool? = nil
+    enum CodingKeys: String, CodingKey { case id = "conversation_id", title, updatedAt = "updated_at", pinned, reviewDate = "review_date", assistantChat = "assistant_chat" }
 }
 
 enum ChatMessageRole: String, Codable, Equatable, Sendable { case user, assistant }
@@ -147,6 +150,9 @@ struct ConversationTurn: Codable, Equatable, Identifiable, Sendable {
     let threadID: String
     let question: String
     let periodDays: Int
+    let action: AssistantProposal?
+    let webSearch: Bool?
+    let timezone: String?
     let status: ConversationTurnStatus
     let runID: String?
     let answer: String?
@@ -161,6 +167,7 @@ struct ConversationTurn: Codable, Equatable, Identifiable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id = "turn_id", conversationID = "conversation_id", messageID = "message_id", threadID = "thread_id"
+        case action, timezone, webSearch = "web_search"
         case question, periodDays = "period_days", status, runID = "run_id", answer
         case errorCode = "error_code", errorMessage = "error_message", retryable
         case steeredInputs = "steered_inputs", targetTurnID = "target_turn_id"
@@ -175,6 +182,9 @@ struct ConversationTurn: Codable, Equatable, Identifiable, Sendable {
         threadID = try values.decode(String.self, forKey: .threadID)
         question = try values.decode(String.self, forKey: .question)
         periodDays = try values.decode(Int.self, forKey: .periodDays)
+        action = try? values.decode(AssistantProposal.self, forKey: .action)
+        webSearch = try values.decodeIfPresent(Bool.self, forKey: .webSearch)
+        timezone = try values.decodeIfPresent(String.self, forKey: .timezone)
         status = try values.decode(ConversationTurnStatus.self, forKey: .status)
         runID = try values.decodeIfPresent(String.self, forKey: .runID)
         answer = try values.decodeIfPresent(String.self, forKey: .answer)
@@ -263,6 +273,7 @@ protocol AgentConversing: Sendable {
     func createConversation() async throws -> Conversation
     func getConversation(id: String) async throws -> Conversation
     func deleteConversation(id: String, deleteMemories: Bool) async throws
+    func submitAssistant(conversationID: String, input: AssistantInput) async throws -> ConversationInputReceipt
     func submitMessage(conversationID: String, messageID: String, question: String, periodDays: Int, snapshot: AnalysisSnapshot?) async throws -> ConversationInputReceipt
     func steerQueuedTurn(conversationID: String, messageID: String, expectedTurnID: String) async throws -> ConversationInputReceipt
     func observeTurn(conversationID: String, turnID: String) async throws -> ConversationTurn
@@ -444,6 +455,11 @@ struct AgentClient: AgentAnalyzing, AgentConversing {
         var components = URLComponents(url: endpoint(["v1", "conversations", id]), resolvingAgainstBaseURL: false)!
         if deleteMemories { components.queryItems = [URLQueryItem(name: "delete_memories", value: "true")] }
         try await requestEmpty(url: components.url!, method: "DELETE", expectedStatus: [204])
+    }
+
+    func submitAssistant(conversationID: String, input: AssistantInput) async throws -> ConversationInputReceipt {
+        try await submitInput(path: ["v1", "conversations", conversationID, "inputs"],
+                              body: JSONEncoder().encode(input), messageID: input.messageID)
     }
 
     func submitMessage(conversationID: String, messageID: String, question: String, periodDays: Int, snapshot: AnalysisSnapshot?) async throws -> ConversationInputReceipt {

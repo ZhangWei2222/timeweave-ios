@@ -83,6 +83,10 @@ final class AIChatViewModel: ObservableObject {
     @Published private(set) var period: AnalysisPeriod
     @Published private var manualPeriod: AnalysisPeriod?
     @Published private(set) var supportsManagement = false
+    let isAssistant: Bool
+    @Published private(set) var supportsWebSearch = false
+    @Published private(set) var cancelling = false
+    private var homeDraft = ""
     private let initialPeriod: AnalysisPeriod
     private var initialConversationID: String?
     private var drafts: [String: (text: String, period: AnalysisPeriod)] = [:]
@@ -114,6 +118,8 @@ final class AIChatViewModel: ObservableObject {
         let question: String
         let messageID: String
         let period: AnalysisPeriod
+        var webSearch = false
+        var timezone = TimeZone.current.identifier
     }
 
     private var supportsDetails = false
@@ -133,11 +139,12 @@ final class AIChatViewModel: ObservableObject {
     init(clientProvider: @escaping @MainActor () throws -> any AgentConversing & AgentAnalyzing,
          serviceScope: @escaping @MainActor () -> String,
          defaults: UserDefaults = .standard,
-         period: AnalysisPeriod = .today, conversationID: String? = nil,
+         period: AnalysisPeriod = .today, conversationID: String? = nil, isAssistant: Bool = false,
          snapshotBuilder: @escaping @MainActor (AnalysisPeriod) throws -> AnalysisSnapshot) {
         self.clientProvider = clientProvider
         self.serviceScope = serviceScope
         self.defaults = defaults
+        self.isAssistant = isAssistant
         self.initialPeriod = period
         self.period = period
         self.initialConversationID = conversationID
@@ -146,11 +153,11 @@ final class AIChatViewModel: ObservableObject {
 
     var canSubmit: Bool {
         let count = draft.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.count
-        return readyToSubmit && (1...500).contains(count)
+        return readyToSubmit && (1...(isAssistant ? AssistantImport.maxScalars : 500)).contains(count)
     }
 
     private var readyToSubmit: Bool {
-        !isSubmitting && !isSwitchingConversation && (mode == .single || (mode == .chat && currentConversation != nil))
+        !isSubmitting && !isSwitchingConversation && (!isAssistant && mode == .single || (mode == .chat && (currentConversation != nil || isAssistant)))
     }
 
     var queuedTurns: [ConversationTurn] {
@@ -158,9 +165,10 @@ final class AIChatViewModel: ObservableObject {
     }
 
     func canSteer(_ turn: ConversationTurn) -> Bool {
-        guard !isSwitchingConversation, let conversation = currentConversation,
+        guard !isSwitchingConversation, turn.webSearch != true, let conversation = currentConversation,
               let id = conversation.activeTurnID else { return false }
-        return conversation.turns.first { $0.id == id }?.periodDays == turn.periodDays
+        guard let active = conversation.turns.first(where: { $0.id == id }) else { return false }
+        return active.periodDays == turn.periodDays && active.webSearch != true
     }
 
     var blockedTurn: ConversationTurn? {
@@ -181,6 +189,10 @@ final class AIChatViewModel: ObservableObject {
             let capabilities = try await client.capabilities()
             guard generation == expectedGeneration, !Task.isCancelled else { return }
             guard capabilities.schemaVersion == 1 else { throw AgentClientError.invalidResponse }
+            if isAssistant && (!capabilities.conversations || capabilities.assistantChat != true) {
+                throw AgentClientError.configuration("服务尚未升级到通用助手，本机工具仍可使用。")
+            }
+            supportsWebSearch = isAssistant && capabilities.webSearch == true
             supportsDetails = capabilities.analysisEntries == true
             supportsManagement = capabilities.conversationManagement == true
             if initialConversationID != nil && !capabilities.conversations {
@@ -193,8 +205,23 @@ final class AIChatViewModel: ObservableObject {
                 error = nil
                 return
             }
-            let summaries = try await client.listConversations()
+            let summaries = try await client.listConversations().filter(matchesMode)
             guard generation == expectedGeneration, !Task.isCancelled else { return }
+            // The local assistant is usable without a login. Opening its home must
+            // never create an empty remote conversation or read the ledger.
+            if isAssistant {
+                let selected: Conversation?
+                if let current = currentConversation, summaries.contains(where: { $0.id == current.id }) {
+                    selected = try await client.getConversation(id: current.id)
+                } else { selected = nil }
+                guard generation == expectedGeneration, !Task.isCancelled else { return }
+                mode = .chat
+                conversations = summaries
+                error = nil
+                if let selected { activateConversation(selected, client: client) }
+                else if currentConversation != nil { returnHome() }
+                return
+            }
             let selected: Conversation
             let openID = currentConversation.flatMap { item in
                 item.reviewDate != nil || summaries.contains(where: { $0.id == item.id }) ? item.id : nil
@@ -222,29 +249,36 @@ final class AIChatViewModel: ObservableObject {
         }
     }
 
-    func submit() {
+    private func matchesMode(_ item: ConversationSummary) -> Bool {
+        (item.assistantChat == true) == isAssistant
+    }
+
+    func submit(webSearch: Bool = false) {
         guard canSubmit else { return }
         let question = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        let submission = pendingSubmission.flatMap { $0.question == question && $0.period == effectivePeriod ? $0 : nil }
-            ?? PendingSubmission(question: question, messageID: UUID().uuidString.lowercased(), period: effectivePeriod)
+        guard !webSearch || (supportsWebSearch && question.unicodeScalars.count <= 400) else { return }
+        let submission = pendingSubmission.flatMap {
+            $0.question == question && $0.period == effectivePeriod && $0.webSearch == webSearch ? $0 : nil
+        }
+            ?? PendingSubmission(question: question, messageID: UUID().uuidString.lowercased(), period: effectivePeriod, webSearch: webSearch)
         submit(submission, clearingDraftAt: draftRevision)
     }
 
     private func submit(_ submission: PendingSubmission, clearingDraftAt submittedDraftRevision: UInt64?) {
-        guard supportsDetails else {
+        guard isAssistant || supportsDetails else {
             error = .configuration("当前服务暂不支持记录明细和备注，请升级 SelfWeave 服务后重新进入分析页。")
             return
         }
         let snapshot: AnalysisSnapshot?
         do {
-            snapshot = currentConversation?.reviewDate == nil ? try snapshotBuilder(submission.period) : nil
+            snapshot = !isAssistant && currentConversation?.reviewDate == nil ? try snapshotBuilder(submission.period) : nil
         }
         catch {
             self.error = .server(code: "snapshot_invalid", message: "无法生成统计快照，请检查本地记录。", retryable: false, runID: nil)
             return
         }
 
-        let conversationID = currentConversation?.id
+        let selectedID = currentConversation?.id
         let client: any AgentConversing & AgentAnalyzing
         do { client = try clientProvider() }
         catch { self.error = normalized(error); return }
@@ -255,9 +289,24 @@ final class AIChatViewModel: ObservableObject {
         submissionTask = Task { [weak self, client] in
             guard let self else { return }
             do {
+                var conversationID = selectedID
+                if self.isAssistant && selectedID == nil {
+                    let created = try await client.createConversation()
+                    guard self.generation == expectedGeneration, !Task.isCancelled else { return }
+                    self.currentConversation = created
+                    self.homeDraft = ""
+                    conversationID = created.id
+                }
                 if let conversationID {
-                    let receipt = try await client.submitMessage(conversationID: conversationID, messageID: submission.messageID,
-                                                                question: submission.question, periodDays: snapshot?.days.count ?? 1, snapshot: snapshot)
+                    let receipt: ConversationInputReceipt
+                    if self.isAssistant {
+                        let input = AssistantInput(messageID: submission.messageID, question: submission.question,
+                                                   timezone: submission.timezone, webSearch: submission.webSearch)
+                        receipt = try await client.submitAssistant(conversationID: conversationID, input: input)
+                    } else {
+                        receipt = try await client.submitMessage(conversationID: conversationID, messageID: submission.messageID,
+                                                               question: submission.question, periodDays: snapshot?.days.count ?? 1, snapshot: snapshot)
+                    }
                     guard self.generation == expectedGeneration, !Task.isCancelled else { return }
                     self.minimumRevision = max(self.minimumRevision, receipt.conversationRevision)
                 } else if let snapshot {
@@ -315,7 +364,8 @@ final class AIChatViewModel: ObservableObject {
         }
         guard let conversationID = currentConversation?.id else { return }
         if let blockedTurn, blockedTurn.status == .paused, blockedTurn.retryable == true {
-            submit(PendingSubmission(question: blockedTurn.question, messageID: blockedTurn.messageID, period: AnalysisPeriod(rawValue: blockedTurn.periodDays) ?? period), clearingDraftAt: nil)
+            submit(PendingSubmission(question: blockedTurn.question, messageID: blockedTurn.messageID, period: AnalysisPeriod(rawValue: blockedTurn.periodDays) ?? period,
+                                     webSearch: blockedTurn.webSearch == true, timezone: blockedTurn.timezone ?? TimeZone.current.identifier), clearingDraftAt: nil)
             return
         }
         let expectedGeneration = generation
@@ -336,6 +386,7 @@ final class AIChatViewModel: ObservableObject {
         loadTask?.cancel()
         loadTask = nil
         isSwitchingConversation = false
+        cancelling = false
         steeringTurnIDs.removeAll()
     }
 
@@ -351,6 +402,8 @@ final class AIChatViewModel: ObservableObject {
         mode = .loading
         initialConversationID = nil
         drafts.removeAll()
+        supportsWebSearch = false
+        homeDraft = ""
         draft = ""
         manualPeriod = nil
         period = initialPeriod
@@ -364,7 +417,45 @@ final class AIChatViewModel: ObservableObject {
         error = nil
     }
 
+    func cancelActiveTurn() async {
+        guard !cancelling, let current = currentConversation, let active = current.activeTurnID ?? current.queueBlockedByTurnID else { return }
+        let expectedGeneration = generation
+        cancelling = true
+        defer { if generation == expectedGeneration { cancelling = false } }
+        do {
+            let client = try clientProvider()
+            _ = try await client.cancelTurn(conversationID: current.id, turnID: active)
+            guard generation == expectedGeneration else { return }
+            error = nil
+            await refreshAndObserve(client: client, conversationID: current.id, expectedGeneration: expectedGeneration)
+        } catch {
+            guard generation == expectedGeneration else { return }
+            self.error = normalized(error)
+        }
+    }
+
+    func returnHome() {
+        guard isAssistant else { return }
+        cancelPolling()
+        if let previous = currentConversation {
+            // An interrupted first submit has no visible history item to return
+            // to. Its draft still belongs to the assistant home.
+            if previous.turns.isEmpty {
+                homeDraft = draft
+            } else {
+                drafts[previous.id] = (draft, period)
+                draft = homeDraft
+            }
+        }
+        currentConversation = nil
+        messages = []
+        error = nil
+        minimumRevision = 0
+        pendingSubmission = nil
+    }
+
     func newConversation() async {
+        if isAssistant { returnHome(); return }
         guard mode == .chat else { return }
         cancelPolling()
         isSwitchingConversation = true
@@ -374,7 +465,7 @@ final class AIChatViewModel: ObservableObject {
             let client = try clientProvider()
             let created = try await client.createConversation()
             guard generation == expectedGeneration else { return }
-            let updated = try await client.listConversations()
+            let updated = try await client.listConversations().filter(matchesMode)
             guard generation == expectedGeneration else { return }
             conversations = updated
             error = nil
@@ -404,7 +495,7 @@ final class AIChatViewModel: ObservableObject {
         let original = generation
         let result = try await clientProvider().searchConversations(query: query)
         guard generation == original, !Task.isCancelled else { throw CancellationError() }
-        return result
+        return result.filter(matchesMode)
     }
 
     func updateConversation(id: String, title: String? = nil, pinned: Bool? = nil) async throws {
@@ -436,7 +527,7 @@ final class AIChatViewModel: ObservableObject {
         minimumRevision = 0
         messages = []
         pendingSubmission = nil
-        draft = ""
+        draft = isAssistant ? homeDraft : ""
         manualPeriod = nil
         period = initialPeriod
         mode = .loading
@@ -503,9 +594,18 @@ final class AIChatViewModel: ObservableObject {
     }
 
     private func activateConversation(_ conversation: Conversation, client: any AgentConversing) {
+        if !conversation.turns.isEmpty, (conversation.turns.first?.periodDays == 0) != isAssistant {
+            error = .configuration("此会话属于其他模式，请从对应入口打开。")
+            return
+        }
         if currentConversation?.id != conversation.id {
+            if isAssistant && currentConversation == nil {
+                homeDraft = draft
+                draft = drafts[conversation.id]?.text ?? ""
+            }
             if let previous = currentConversation {
-                drafts[previous.id] = (draft, effectivePeriod)
+                if isAssistant && previous.turns.isEmpty { homeDraft = draft }
+                else { drafts[previous.id] = (draft, effectivePeriod) }
                 let saved = drafts[conversation.id]
                 draft = saved?.text ?? ""
                 period = saved?.period ?? conversation.turns.last.flatMap { AnalysisPeriod(rawValue: $0.periodDays) } ?? initialPeriod
@@ -517,7 +617,7 @@ final class AIChatViewModel: ObservableObject {
         if conversation.revision >= minimumRevision {
             applyConversation(conversation)
         }
-        if conversation.reviewDate == nil { persistSelection(conversation.id) }
+        if !isAssistant && conversation.reviewDate == nil { persistSelection(conversation.id) }
         startObservingIfNeeded(client: client)
     }
 
@@ -526,7 +626,7 @@ final class AIChatViewModel: ObservableObject {
         currentConversation = conversation
         messages = conversation.messages
         conversations.removeAll { $0.id == conversation.id }
-        if conversation.belongsInChatHistory {
+        if conversation.belongsInChatHistory && matchesMode(conversation.summary) {
             conversations.insert(conversation.summary, at: 0)
         }
     }

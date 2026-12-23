@@ -1,6 +1,7 @@
 import datetime as dt
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -57,10 +58,10 @@ class RenewalTests(unittest.TestCase):
             r.verify_copy(target, expected)
 
     def simulate(self):
-        self.stub("run")  # no system notifications
-        self.stub("check_device")
+        self.commands = self.stub("run")  # no external commands
+        self.check = self.stub("check_device")
         self.build = self.stub("build", return_value=("app", 4000000000))
-        self.stub("installed", return_value="new")
+        self.installed = self.stub("installed", return_value="new")
         self.install = self.stub("device", return_value={"installedApplications": [
             {"installationURL": "new", "bundleID": r.BUNDLE}]})
         self.files = self.stub("manifest", return_value={"file": (30, 1)})
@@ -129,6 +130,131 @@ class RenewalTests(unittest.TestCase):
         self.assertEqual(r.execute("scheduled"), 1)
         self.assertEqual(r.execute("scheduled"), 1)
         self.assertEqual(self.install.call_count, 1)
+
+    def test_only_manual_upgrade_allows_usb(self):
+        self.stub("installed", return_value="old")
+        details = {"connectionProperties": {"transportType": "wired"},
+                   "deviceProperties": {"developerModeStatus": "enabled"}}
+        self.stub("device", return_value=details)
+        with self.assertRaises(r.Stop):
+            r.check_device(self.config)
+        r.check_device(self.config, allow_usb=True)
+        details["connectionProperties"]["transportType"] = "localNetwork"
+        r.check_device(self.config)
+        r.check_device(self.config, allow_usb=True)
+        details["deviceProperties"]["developerModeStatus"] = "disabled"
+        with self.assertRaises(r.Stop):
+            r.check_device(self.config, allow_usb=True)
+
+    def simulate_upgrade(self):
+        self.simulate()
+        self.old, self.new = "a" * 40, "b" * 40
+        self.config.update(revision=self.old, build="6", team="T")
+        r.save("config.json", self.config)
+        (self.root / "source").mkdir()
+        (self.root / "source/main.swift").write_text("old")
+        self.history = self.root / "versions" / ("6-" + self.old)
+
+        def fake_run(*cmd, **kwargs):
+            if cmd == ("git", "rev-parse", "--verify", self.new + "^{commit}"):
+                return self.new.encode()
+            if cmd == ("git", "merge-base", "--is-ancestor", self.old, self.new):
+                return b""
+            if cmd == ("git", "merge-base", "--is-ancestor", self.new, "refs/remotes/origin/main"):
+                return b""
+            if cmd == ("git", "archive", self.new, "TimeWeave", "TimeWeave.xcodeproj"):
+                return b"archive"
+            if cmd[0] == "/usr/bin/tar" and kwargs.get("input") == b"archive":
+                (cmd[-1] / "main.swift").write_text("new")
+                return b""
+            raise AssertionError(cmd)
+
+        self.commands.side_effect = fake_run
+
+    def assert_still_pinned(self):
+        self.assertEqual(json.loads((self.root / "config.json").read_text()), self.config)
+        self.assertEqual((self.root / "source/main.swift").read_text(), "old")
+
+    def test_upgrade_verifies_candidate_then_pins_and_preserves_previous(self):
+        self.simulate_upgrade()
+
+        def build(config, work, source):
+            self.assert_still_pinned()
+            self.assertEqual((config["build"], config["team"]), ("7", "T"))
+            self.assertEqual((source / "main.swift").read_text(), "new")
+            return "app", 4000000000
+
+        self.build.side_effect = build
+        self.assertEqual(r.execute("upgrade", self.new, "7"), 0)
+        self.assertEqual(self.check.call_count, 2)
+        for args, kwargs in self.check.call_args_list:
+            self.assertEqual(args[0], self.config)
+            self.assertTrue(kwargs["allow_usb"])
+        self.assertEqual([call.args[0]["build"] for call in self.copy.call_args_list], ["6", "7"])
+        self.assertEqual(self.installed.call_args.args[0]["build"], "7")
+        current = json.loads((self.root / "config.json").read_text())
+        self.assertEqual(current, dict(self.config, revision=self.new, build="7", url="new",
+                                       expires=4000000000, completed=r.saturday(dt.datetime.now(r.ZONE)).isoformat()))
+        self.assertEqual((self.root / "source/main.swift").read_text(), "new")
+        self.assertEqual((self.history / "source/main.swift").read_text(), "old")
+        self.assertEqual(json.loads((self.history / "config.json").read_text()), self.config)
+        self.assertFalse((self.root / "pending.json").exists())
+        self.assertEqual(r.execute("scheduled"), 0)
+        self.install.assert_called_once()
+
+    def test_upgrade_rejects_invalid_build_revision_or_history_before_device_access(self):
+        self.simulate_upgrade()
+        for commit, number in [(self.old, "7"), ("HEAD", "7"), (self.new[:8], "7"),
+                               (self.new, "6"), (self.new, "5"), (self.new, "07"), (self.new, "7.2")]:
+            self.assertEqual(r.execute("upgrade", commit, number), 1)
+        self.commands.assert_not_called()
+        success = self.commands.side_effect
+        for rejected in (self.old, self.new):
+            def reject(*args, **kwargs):
+                if args[:4] == ("git", "merge-base", "--is-ancestor", rejected):
+                    raise subprocess.CalledProcessError(1, args)
+                return success(*args, **kwargs)
+            self.commands.side_effect = reject
+            self.assertEqual(r.execute("upgrade", self.new, "7"), 1)
+        self.check.assert_not_called()
+        self.build.assert_not_called()
+        self.install.assert_not_called()
+        self.assert_still_pinned()
+
+    def test_upgrade_does_not_install_if_backup_changed(self):
+        self.simulate_upgrade()
+        self.files.return_value = {"file": (30, 2)}
+        self.assertEqual(r.execute("upgrade", self.new, "7"), 1)
+        self.assert_still_pinned()
+        self.install.assert_not_called()
+        self.assertFalse((self.root / "pending.json").exists())
+
+    def test_upgrade_bad_receipt_blocks_manual_and_scheduled_retries(self):
+        self.simulate_upgrade()
+        self.installed.return_value = "unexpected"
+        self.assertEqual(r.execute("upgrade", self.new, "7"), 1)
+        self.assert_still_pinned()
+        pending = json.loads((self.root / "pending.json").read_text())
+        self.assertEqual((pending["revision"], pending["build"]), (self.new, "7"))
+        self.assertEqual((self.root / "backups" / pending["backup"] / "file").read_text(), "backup")
+        self.assertEqual(r.execute("upgrade", self.new, "7"), 1)
+        self.assertEqual(r.execute("scheduled"), 1)
+        self.install.assert_called_once()
+
+    def test_upgrade_restores_old_source_if_config_write_fails(self):
+        self.simulate_upgrade()
+        save = r.save
+
+        def fail(name, value):
+            if name == "config.json":
+                raise OSError("disk full")
+            save(name, value)
+
+        self.stub("save", side_effect=fail)
+        self.assertEqual(r.execute("upgrade", self.new, "7"), 1)
+        self.assert_still_pinned()
+        self.assertTrue((self.root / "pending.json").exists())
+        self.install.assert_called_once()
 
 
 if __name__ == "__main__":

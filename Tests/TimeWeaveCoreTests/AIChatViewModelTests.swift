@@ -724,3 +724,11 @@ private extension AgentConversing {
     func searchConversations(query: String) async throws -> [ConversationSummary] { throw AgentClientError.invalidResponse }
     func updateConversation(id: String, title: String?, pinned: Bool?) async throws -> Conversation { throw AgentClientError.invalidResponse }
 }
+
+
+extension AgentConversing {
+    func submitAssistant(conversationID: String, input: AssistantInput) async throws -> ConversationInputReceipt {
+        XCTFail("Unexpected assistant request from time analysis")
+        throw AgentClientError.invalidResponse
+    }
+}

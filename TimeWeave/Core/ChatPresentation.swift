@@ -19,7 +19,8 @@ extension AnalysisPeriod {
 
 extension Conversation {
     var summary: ConversationSummary {
-        ConversationSummary(id: id, title: title, updatedAt: updatedAt, pinned: pinned, reviewDate: reviewDate)
+        ConversationSummary(id: id, title: title, updatedAt: updatedAt, pinned: pinned, reviewDate: reviewDate,
+                            assistantChat: turns.first?.periodDays == 0 ? true : nil)
     }
     var belongsInChatHistory: Bool { reviewDate == nil || turns.count > 1 }
 }

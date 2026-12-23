@@ -3,6 +3,64 @@ import XCTest
 // Opt-in scheme. Use an isolated simulator.
 final class LocalAnalysisUITests: XCTestCase {
     @MainActor
+    func testAssistantOfflineProposalAndRecords() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments += ["--reset-ledger-for-ui-testing", "-AppleLocale", "zh_CN"]
+        app.launch()
+        let editor = app.textFields["assistantComposer"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 8))
+        capture(app, "个人助手首页")
+        editor.tap()
+        editor.typeText("导航到北京南站")
+        app.buttons["assistantSend"].tap()
+        let close = app.buttons["assistantActionDismiss"]
+        XCTAssertTrue(close.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["北京南站"].exists)
+        capture(app, "本机导航预览")
+        close.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 3))
+        app.buttons["quick_calendar"].tap()
+        XCTAssertTrue(app.textFields["assistantActionTitle"].waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons["assistantActionConfirm"].isEnabled)
+        close.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 3))
+        app.tabBars.buttons["记录"].tap()
+        XCTAssertTrue(app.buttons["startTimer"].waitForExistence(timeout: 5))
+        app.buttons["startTimer"].tap()
+        app.tabBars.buttons["助手"].tap()
+        XCTAssertTrue(app.staticTexts["正在计时"].waitForExistence(timeout: 5))
+        app.tabBars.buttons["记录"].tap()
+        XCTAssertTrue(app.buttons["stopTimer"].waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    func testAssistantCompareAndPermissions() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments.append("--reset-ledger-for-ui-testing")
+        app.launch()
+        let compare = app.buttons.containing(NSPredicate(format: "label CONTAINS %@", "商品比价")).firstMatch
+        XCTAssertTrue(compare.waitForExistence(timeout: 5))
+        compare.tap()
+        let a = app.textFields["price_淘宝"]
+        XCTAssertTrue(a.waitForExistence(timeout: 3))
+        a.tap()
+        a.typeText("1450")
+        let b = app.textFields["price_京东"]
+        b.tap()
+        b.typeText("1299")
+        XCTAssertTrue(app.staticTexts["最低"].waitForExistence(timeout: 4))
+        capture(app, "比价核对")
+        app.buttons["生成比价分析草稿"].tap()
+        let editor = app.textFields["assistantComposer"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        XCTAssertTrue((editor.value as? String)?.contains("1299") == true)
+        app.buttons.containing(NSPredicate(format: "label CONTAINS %@", "查看安排")).firstMatch.tap()
+        XCTAssertTrue(app.buttons["assistantAgendaRead"].waitForExistence(timeout: 4))
+    }
+
+    @MainActor
     private func openRecordedDay() -> XCUIApplication {
         let app = openTimerEditor()
         selectWorkCategory(in: app)
@@ -257,6 +315,7 @@ final class LocalAnalysisUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments += ["--reset-ledger-for-ui-testing", "-AppleLocale", "zh_CN"]
         app.launch()
+        app.tabBars.buttons["记录"].tap()
         app.buttons["startTimer"].tap()
         app.buttons["stopTimer"].tap()
         XCTAssertTrue(app.buttons["saveEntry"].waitForExistence(timeout: 5))
@@ -305,6 +364,7 @@ final class LocalAnalysisUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments.append("--reset-ledger-for-ui-testing")
         app.launch()
+        app.tabBars.buttons["记录"].tap()
 
         XCTAssertTrue(app.buttons["startTimer"].waitForExistence(timeout: 5))
         let initialEntryCount = app.buttons.matching(identifier: "timeEntry").count
@@ -335,6 +395,7 @@ final class LocalAnalysisUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments += ["--reset-ledger-for-ui-testing", "--seed-many-categories-for-ui-testing"]
         app.launch()
+        app.tabBars.buttons["记录"].tap()
 
         XCTAssertTrue(app.buttons["startTimer"].waitForExistence(timeout: 5))
         app.buttons["startTimer"].tap()

@@ -11,14 +11,34 @@ struct AIAnalysisView: View {
     @State private var destination: ChatDestination?
     @State private var sidebarOpen = false
     @FocusState private var composing: Bool
+    @ObservedObject private var inbox = AssistantInbox.shared
+    private let showRecords: () -> Void
+    @State private var localProposal: LocalProposal?
+    @State private var showCompare = false
+    @State private var showAgenda = false
+    @State private var agendaTomorrow = false
+    @State private var incomingDraft: String?
+    @State private var hiddenActions: Set<String> = []
+    @State private var webQuery: String?
+    @State private var connectionAlert = false
 
-    init(period: AnalysisPeriod, store: TimeStore, service: AnalysisServiceSettings, conversationID: String? = nil) {
+    private struct LocalProposal: Identifiable {
+        let id = UUID()
+        let action: AssistantAction
+    }
+
+    init(period: AnalysisPeriod, store: TimeStore, service: AnalysisServiceSettings, conversationID: String? = nil,
+         isAssistant: Bool = false, showRecords: @escaping () -> Void = {}) {
+        self.showRecords = showRecords
         self.service = service
         _model = StateObject(wrappedValue: AIChatViewModel(
             clientProvider: { try service.makeClient() },
             serviceScope: { service.remoteAddress + "#" + (service.accountID ?? "remote") },
-            period: period, conversationID: conversationID
-        ) { range in try AnalysisSnapshotBuilder.build(ledger: store.ledger, period: range.rawValue) })
+            period: period, conversationID: conversationID, isAssistant: isAssistant
+        ) { range in
+            guard !isAssistant, store.loadError == nil else { throw LedgerError("无法使用时间记录。") }
+            return try AnalysisSnapshotBuilder.build(ledger: store.ledger, period: range.rawValue)
+        })
     }
 
     var body: some View {
@@ -26,7 +46,7 @@ struct AIAnalysisView: View {
             VStack(spacing: 0) {
                 timeline
                 Divider()
-                composer
+                if model.isAssistant { assistantComposer } else { composer }
             }
             .background(Palette.background)
             .accessibilityHidden(sidebarOpen)
@@ -46,7 +66,7 @@ struct AIAnalysisView: View {
                 }.transition(.move(edge: .leading))
             }
         }
-        .navigationTitle(model.currentConversation.flatMap { $0.title == "新对话" ? nil : $0.title } ?? "AI 助手")
+        .navigationTitle(model.currentConversation.flatMap { $0.title == "新对话" ? nil : $0.title } ?? (model.isAssistant ? "时序助手" : "AI 助手"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(sidebarOpen ? .hidden : .visible, for: .navigationBar, .tabBar)
         .toolbar {
@@ -58,7 +78,13 @@ struct AIAnalysisView: View {
                     Label("对话与设置", systemImage: "sidebar.left")
                 }.accessibilityIdentifier("analysisConversations")
             }
-            if model.mode == .chat {
+            if model.isAssistant && model.currentConversation == nil {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button { destination = .settings } label: {
+                        Label("账号与服务", systemImage: "person.crop.circle")
+                    }
+                }
+            } else if model.mode == .chat {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
                         closeSidebar()
@@ -89,10 +115,34 @@ struct AIAnalysisView: View {
                 }
             }
         }
+        .sheet(item: $localProposal) { item in
+            ScrollView {
+                AssistantActionCard(action: item.action, actionID: item.id.uuidString) {
+                    localProposal = nil
+                }.padding()
+            }
+            .background(Palette.background)
+            .presentationDetents([.medium, .large])
+        }
+        .sheet(isPresented: $showCompare) { AssistantCompare(onCompose: importDraft) }
+        .sheet(isPresented: $showAgenda) { AssistantAgenda(tomorrow: agendaTomorrow, onCompose: importDraft) }
+        .confirmationDialog("输入框里已有草稿。如何处理新内容？", isPresented: Binding(
+            get: { incomingDraft != nil }, set: { if !$0 { incomingDraft = nil } }
+        ), titleVisibility: .visible, presenting: incomingDraft) { text in
+            Button("追加到原草稿") { model.draft += "\n" + text }
+            Button("替换原草稿", role: .destructive) { model.draft = text }
+            Button("取消", role: .cancel) {}
+        }
+        .onAppear { receiveIntent() }
+        .onChange(of: inbox.pending?.id) { _ in receiveIntent() }
         .task { await model.load() }
         .onChange(of: service.revision) { _ in
             sidebarOpen = false
-            model.serviceConfigurationChanged()
+            if !model.isAssistant { model.serviceConfigurationChanged() }
+        }
+        .onChange(of: model.currentConversation?.id) { _ in
+            webQuery = nil
+            hiddenActions = []
         }
         .onChange(of: model.currentConversation) { item in
             if let item, item.reviewDate != nil, item.turns.first?.status == .completed { reviews.markRead(item.id) }
@@ -158,11 +208,29 @@ struct AIAnalysisView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 12) {
-                    if model.messages.isEmpty && model.error == nil && model.blockedTurnError == nil && !analysisInProgress {
-                        if model.mode == .loading { ProgressView().padding() } else { welcome }
+                    if model.messages.isEmpty && model.blockedTurnError == nil && !analysisInProgress {
+                        if model.isAssistant {
+                            AssistantHome(model: model, propose: propose, compose: importDraft,
+                                          compare: { showCompare = true }, showRecords: showRecords,
+                                          showSettings: { destination = .settings }, showAgenda: { agendaTomorrow = false; showAgenda = true }).id("home-top")
+                        } else if model.error == nil {
+                            if model.mode == .loading { ProgressView().padding() } else { welcome }
+                        }
                     }
                     ForEach(model.messages) { message in
                         messageBubble(message)
+                        if model.isAssistant, message.role == .assistant,
+                           let turn = model.currentConversation?.turns.first(where: { $0.id == message.turnID }),
+                           turn.status == .completed, let action = turn.action?.action {
+                            if hiddenActions.contains(turn.id) {
+                                Button("重新查看操作") { _ = hiddenActions.remove(turn.id) }
+                                    .font(.subheadline)
+                            } else {
+                                AssistantActionCard(action: action, actionID: receiptID(turn)) {
+                                    _ = hiddenActions.insert(turn.id)
+                                }
+                            }
+                        }
                     }
                     if analysisInProgress {
                         if let item = model.currentConversation, let active = item.activeTurnID,
@@ -175,13 +243,18 @@ struct AIAnalysisView: View {
                         }
                         HStack {
                             ProgressView()
-                            Text("正在思考…").font(.subheadline).foregroundStyle(.secondary)
+                            Text(progressLabel).font(.subheadline).foregroundStyle(.secondary)
                             Spacer()
+                            if model.currentConversation?.activeTurnID != nil {
+                                Button("停止") { Task { await model.cancelActiveTurn() } }
+                                    .disabled(model.cancelling)
+                            }
                         }.padding(12).accessibilityIdentifier("analysisPending")
                     }
-                    if let error = model.error ?? model.blockedTurnError {
+                    if let error = model.error ?? model.blockedTurnError,
+                       !(model.isAssistant && model.mode == .loading && model.messages.isEmpty) {
                         Card {
-                            Label("暂时无法分析", systemImage: "exclamationmark.triangle").font(.headline)
+                            Label(model.isAssistant ? "任务暂时中断" : "暂时无法分析", systemImage: "exclamationmark.triangle").font(.headline)
                             Text(error.localizedDescription).font(.subheadline)
                             if model.mode == .loading {
                                 Button("重试") { Task { await model.load() } }
@@ -189,14 +262,23 @@ struct AIAnalysisView: View {
                             } else if error.retryable {
                                 Button("重试", action: model.retry).disabled(model.isSubmitting)
                             }
+                            if model.blockedTurn != nil {
+                                Button("取消本轮任务") { Task { await model.cancelActiveTurn() } }.disabled(model.cancelling)
+                            }
                         }.accessibilityIdentifier("analysisError")
+                    }
+                    if model.isAssistant, model.currentConversation?.turns.last?.status == .cancelled {
+                        Text("本轮任务已取消").font(.caption).foregroundStyle(.secondary)
                     }
                     Color.clear.frame(height: 1).id("chat-bottom")
                 }
                 .padding(16)
             }
             .scrollDismissesKeyboard(.interactively)
-            .onChange(of: model.messages.last?.id) { _ in proxy.scrollTo("chat-bottom", anchor: .bottom) }
+            .onChange(of: model.messages.last?.id) { id in
+                if id != nil { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+                else { proxy.scrollTo("home-top", anchor: .top) }
+            }
             .onChange(of: analysisInProgress) { _ in proxy.scrollTo("chat-bottom", anchor: .bottom) }
             .onChange(of: composing) { typing in
                 if typing && !model.messages.isEmpty { proxy.scrollTo("chat-bottom", anchor: .bottom) }
@@ -209,11 +291,19 @@ struct AIAnalysisView: View {
         HStack {
             if message.role == .user { Spacer(minLength: 48) }
             VStack(alignment: .leading, spacing: 6) {
-                Text(message.role == .user ? "你" : "TimeWeave")
+                Text(message.role == .user ? "你" : (model.isAssistant ? "时序助手" : "TimeWeave"))
                     .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 Text(message.role == .assistant ? ChatFormatting.answer(message.text) : AttributedString(message.text))
                     .lineSpacing(3).textSelection(.enabled)
                 if message.role == .assistant {
+                    if model.isAssistant {
+                        HStack {
+                            Button { UIPasteboard.general.string = message.text } label: {
+                                Label("复制", systemImage: "doc.on.doc")
+                            }
+                            ShareLink(item: message.text) { Label("分享", systemImage: "square.and.arrow.up") }
+                        }.font(.caption).padding(.top, 5)
+                    }
                     if let changes = model.currentConversation?.turns.first(where: { $0.id == message.turnID })?.memoryChanges {
                         ForEach(changes) { change in
                             Label(change.status == .active ? "已记住：\(change.text)" : "待你确认：\(change.text)",
@@ -423,7 +513,7 @@ struct AnalysisServiceSettingsView: View {
                         Button("删除已保存的远端令牌", role: .destructive) { confirmingDelete = true }
                     }
                 } header: { Text("远端服务") } footer: {
-                    Text("手动提问会将问题、所选范围的统计、起止时间、分类和完整备注直接发送到此服务及其模型。多轮对话由服务端保存。每日复盘的备注开关在插件中单独设置。首次注册请先扫码配对。")
+                    Text("时间分析会将问题、所选范围的统计、起止时间、分类和完整备注发送到此服务及其模型。通用助手不自动附带账本。图片和文件在本机提取文字，点击发送才提交草稿。多轮对话由服务端保存。每日复盘的备注开关在插件中单独设置。首次注册请先扫码配对。")
                 }
                 if pairingInProgress { ProgressView("正在配对…") }
                 if let error { Section { Text(error).foregroundStyle(.red).accessibilityIdentifier("serviceSettingsError") } }
@@ -572,6 +662,140 @@ private struct PairingCodeScanner: UIViewControllerRepresentable {
             guard !finished else { return }
             finished = true
             onUnavailable()
+        }
+    }
+}
+
+private extension AIAnalysisView {
+    var progressLabel: String {
+        if model.isSubmitting { return "正在提交…" }
+        if let item = model.currentConversation,
+           let current = item.turns.first(where: { $0.id == item.activeTurnID }),
+           current.webSearch == true { return "正在检索公开资料并整理来源…" }
+        return "正在思考…"
+    }
+
+    func receiptID(_ turn: ConversationTurn) -> String {
+        [service.remoteAddress, service.accountID ?? "remote", turn.conversationID, turn.id].joined(separator: "#")
+    }
+
+    func receiveIntent() {
+        guard model.isAssistant, inbox.pending != nil, let text = inbox.take() else { return }
+        closeSidebar()
+        destination = nil
+        showCompare = false
+        showAgenda = false
+        localProposal = nil
+        webQuery = nil
+        if model.currentConversation != nil { model.returnHome() }
+        importDraft(text)
+    }
+
+    func propose(_ action: AssistantAction) {
+        composing = false
+        localProposal = LocalProposal(action: action)
+    }
+
+    func importDraft(_ text: String) {
+        if model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { model.draft = text }
+        else { incomingDraft = text }
+    }
+
+    var trimmed: String { model.draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var localAction: AssistantAction? {
+        guard trimmed.count <= 300, !trimmed.contains("\n") else { return nil }
+        return AssistantAction.parse(trimmed)
+    }
+
+    func sendAssistant() {
+        composing = false
+        if let action = localAction {
+            propose(action)
+            model.draft = ""
+        } else if ["我的日程", "今天的日程", "明天的日程", "查看安排"].contains(trimmed) {
+            agendaTomorrow = trimmed.hasPrefix("明天")
+            showAgenda = true
+            model.draft = ""
+        } else if ["商品比价", "帮我比价", "比价"].contains(trimmed) {
+            showCompare = true
+            model.draft = ""
+        } else if ["开始计时", "停止计时", "结束计时", "时间记录"].contains(trimmed) {
+            showRecords()
+            model.draft = ""
+        } else if model.canSubmit {
+            model.submit()
+        } else {
+            connectionAlert = true
+        }
+    }
+
+    var assistantComposer: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !model.queuedTurns.isEmpty {
+                ScrollView { queuedMessageRows }.frame(maxHeight: 106)
+            }
+            AssistantCaptureBar(onImport: importDraft)
+                .id("\(service.revision)-\(model.currentConversation?.id ?? "home")")
+            HStack(alignment: .bottom, spacing: 6) {
+                TextField("说说你想做的事…", text: $model.draft, axis: .vertical)
+                    .lineLimit(1...5).focused($composing)
+                    .padding(.vertical, 10).padding(.leading, 12)
+                    .accessibilityIdentifier("assistantComposer")
+                Button(action: sendAssistant) {
+                    Image(systemName: "arrow.up.circle.fill").font(.system(size: 33))
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel(localAction == nil ? "发送" : "预览操作")
+                .accessibilityIdentifier("assistantSend")
+                .disabled(trimmed.isEmpty || trimmed.unicodeScalars.count > AssistantImport.maxScalars || model.isSubmitting)
+            }
+            .background(Palette.background, in: RoundedRectangle(cornerRadius: 19))
+            HStack {
+                Button {
+                    composing = false
+                    webQuery = trimmed
+                } label: {
+                    Label("联网搜索", systemImage: "globe").font(.caption.weight(.medium))
+                }.accessibilityIdentifier("assistantWebSearch")
+                Spacer()
+                if trimmed.unicodeScalars.count > AssistantImport.maxScalars {
+                    Text("超过 12,000 字，请精简").foregroundStyle(.red)
+                } else if localAction != nil {
+                    Label("本机预览，确认后执行", systemImage: "iphone")
+                } else if model.mode == .chat {
+                    Text("云端问答 · 不附带时间记录")
+                } else {
+                    Text("可使用本机工具")
+                }
+            }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 4).padding(.top, 2)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 9).background(Palette.card)
+        .alert("连接助手服务", isPresented: $connectionAlert) {
+            Button("账号与服务") { destination = .settings }
+            Button("重新连接") { Task { await model.load() } }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(model.error?.localizedDescription ?? "请稍后重试。你也可以输入「导航到北京南站」或「倒计时25分钟」来使用本机工具。")
+        }
+        .alert("联网搜索", isPresented: Binding(get: { webQuery != nil }, set: { if !$0 { webQuery = nil } }),
+               presenting: webQuery) { query in
+            if (1...400).contains(query.unicodeScalars.count) {
+                if model.supportsWebSearch && model.canSubmit {
+                    Button("搜索并整理") {
+                        if query == trimmed { model.submit(webSearch: true) }
+                    }
+                }
+                Button("在浏览器中搜索") {
+                    if let url = AssistantSearchURL.web(query) { UIApplication.shared.open(url) }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { query in
+            if !(1...400).contains(query.unicodeScalars.count) {
+                Text("在输入框填写 1 到 400 字的公开关键词，再点联网搜索。")
+            } else {
+                Text("只把下面的文字发送给所选搜索服务。请移除私人信息。\n\n" + query)
+            }
         }
     }
 }

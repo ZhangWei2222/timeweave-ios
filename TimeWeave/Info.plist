@@ -3,6 +3,26 @@
 <plist version="1.0">
 <dict>
     <key>NSCameraUsageDescription</key>
-    <string>用于扫描远端分析服务的一次性配对二维码。</string>
+    <string>用于扫描配对二维码或拍摄需要识别的文字。</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>你点听写时，使用麦克风将语音转为可编辑的草稿。</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>将口述的请求识别为文字，确认后再提交。</string>
+    <key>NSCalendarsUsageDescription</key>
+    <string>查看你选择日期的安排，或将你确认的日程保存到日历。</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>在本机查看两天内的日程，生成可编辑的计划草稿。</string>
+    <key>NSCalendarsWriteOnlyAccessUsageDescription</key>
+    <string>只向日历添加你确认的日程。</string>
+    <key>NSRemindersUsageDescription</key>
+    <string>在提醒事项中保存你确认的提醒。</string>
+    <key>NSRemindersFullAccessUsageDescription</key>
+    <string>用于在系统提醒事项中添加你确认的内容。</string>
+    <key>NSAlarmKitUsageDescription</key>
+    <string>在你指定的时间或倒计时结束后响铃。</string>
+    <key>LSApplicationQueriesSchemes</key>
+    <array>
+        <string>iosamap</string>
+    </array>
 </dict>
 </plist>

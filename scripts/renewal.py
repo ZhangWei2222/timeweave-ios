@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -54,7 +55,7 @@ def device(config, *args):
                   "--device", config["device"], "--timeout", "90", "-q", "-j", "-", timeout=110)
         return json.loads(raw)["result"]
     except subprocess.SubprocessError as error:
-        raise Stop("真机操作失败（%s）。请确认同一 Wi-Fi、解锁、配对和开发者模式。" %
+        raise Stop("真机操作失败（%s）。请确认连接、解锁、配对和开发者模式。" %
                    " ".join(args[:2])) from error
 
 
@@ -67,11 +68,13 @@ def installed(config):
     return apps[0]["url"]
 
 
-def check_device(config):
+def check_device(config, allow_usb=False):
     require(installed(config) == config["url"], "时序已被其他安装替换，请核对版本并重新绑定。")
     info = device(config, "info", "details")
-    require(info["connectionProperties"].get("transportType") == "localNetwork" and
+    allowed = ("localNetwork", "wired") if allow_usb else ("localNetwork",)
+    require(info["connectionProperties"].get("transportType") in allowed and
             info["deviceProperties"].get("developerModeStatus") == "enabled",
+            "请确认手机已通过 USB 或 Wi-Fi 连接，且开发者模式开启。" if allow_usb else
             "请确认手机已无线连接，且开发者模式开启。")
 
 
@@ -122,13 +125,13 @@ def request_new_profile(config):
         restore_profiles(held)
 
 
-def build(config, work):
+def build(config, work, source=None):
     with request_new_profile(config), (ROOT / "build.log").open("wb") as log:
         run("/usr/bin/xcodebuild", "-project", "TimeWeave.xcodeproj", "-scheme", "TimeWeave",
             "-configuration", "Release", "-destination", "generic/platform=iOS",
             "-allowProvisioningUpdates", "-derivedDataPath", work / "build",
             "DEVELOPMENT_TEAM=" + config["team"], "CURRENT_PROJECT_VERSION=" + config["build"],
-            "CODE_SIGN_STYLE=Automatic", "build", cwd=ROOT / "source", stdout=log,
+            "CODE_SIGN_STYLE=Automatic", "build", cwd=source or ROOT / "source", stdout=log,
             stderr=subprocess.STDOUT, timeout=600)
     app = work / "build/Build/Products/Release-iphoneos/TimeWeave.app"
     new = inspect_app(app, config["device"])
@@ -172,9 +175,51 @@ def snapshot(config, target):
     return before, hashes
 
 
-def renew(config, work, check=False):
-    check_device(config)
-    app, expires = build(config, work)
+def export_source(revision, source):
+    source.mkdir(parents=True)
+    archive = run("git", "archive", revision, "TimeWeave", "TimeWeave.xcodeproj")
+    run("/usr/bin/tar", "-xf", "-", "-C", source, input=archive)
+
+
+def prepare_upgrade(config, revision, number, work):
+    old = config["revision"]
+    require(re.fullmatch("[0-9a-f]{40}", revision or "") and re.fullmatch("[0-9a-f]{40}", old)
+            and old != revision, "请指定新版本的完整 Git 提交号。")
+    require(re.fullmatch("[1-9][0-9]*", number or "") and re.fullmatch("[0-9]+", config["build"])
+            and int(number) > int(config["build"]), "构建号须为大于当前构建的正整数。")
+    require((ROOT / "source").is_dir() and not (ROOT / "source").is_symlink(), "原续签源码目录异常。")
+    try:
+        commit = run("git", "rev-parse", "--verify", revision + "^{commit}").decode().strip()
+        require(commit == revision, "请直接指定提交，不接受标签对象。")
+        run("git", "merge-base", "--is-ancestor", old, revision)
+        run("git", "merge-base", "--is-ancestor", revision, "refs/remotes/origin/main")
+    except subprocess.CalledProcessError as error:
+        raise Stop("无法验证从旧版本到新版本再到 origin/main 的提交关系，请先更新远端引用。") from error
+    export_source(revision, work / "source")
+    return dict(config, revision=revision, build=number)
+
+
+def activate_upgrade(previous, candidate, work):
+    # The installation lock and pending.json cover both renames and the config swap.
+    source = ROOT / "source"
+    history = ROOT / "versions" / (previous["build"] + "-" + previous["revision"])
+    history.mkdir(parents=True)
+    shutil.copy2(ROOT / "config.json", history / "config.json")
+    source.rename(history / "source")
+    try:
+        (work / "source").rename(source)
+        save("config.json", candidate)
+    except Exception:
+        if source.exists():
+            source.rename(work / "source")
+        (history / "source").rename(source)
+        raise
+
+
+def renew(config, work, check=False, upgrade=None):
+    target = config if upgrade is None else upgrade
+    check_device(config, allow_usb=upgrade is not None)
+    app, expires = build(target, work, work / "source" if upgrade is not None else None)
     require(expires > max(config["expires"], dt.datetime.now().timestamp() + 5 * 86400),
             "Xcode 未签发足够长的新描述文件，未覆盖安装。")
     before, hashes = snapshot(config, work / "data")
@@ -185,15 +230,20 @@ def renew(config, work, check=False):
     if check:
         return "演练通过，%d 个文件已备份，新签名有效至 %s，未安装。" % (
             len(hashes), dt.datetime.fromtimestamp(expires, ZONE).isoformat())
-    check_device(config)
+    check_device(config, allow_usb=upgrade is not None)
     require(before == manifest(config), "安装前数据发生变化，未覆盖安装。")
-    save("pending.json", {"backup": dest.name, "expires": expires})
+    pending = {"backup": dest.name, "expires": expires}
+    if upgrade is not None:
+        pending.update(revision=target["revision"], build=target["build"])
+    save("pending.json", pending)
     result = device(config, "install", "app", app)["installedApplications"]
     require(len(result) == 1 and result[0]["bundleID"] == BUNDLE and
-            result[0]["installationURL"] == installed(config), "安装回执不匹配。")
-    _, after = snapshot(config, work / "after")
+            result[0]["installationURL"] == installed(target), "安装回执不匹配。")
+    _, after = snapshot(target, work / "after")
     require(after == hashes, "安装前后记录不同，已保留备份，请人工核对。")
-    config.update(url=result[0]["installationURL"], expires=expires)
+    target.update(url=result[0]["installationURL"], expires=expires)
+    if upgrade is not None:
+        return "已升级至构建 %s，安装前后 %d 个文件逐一校验一致。" % (target["build"], len(hashes))
     return "续签成功，安装前后 %d 个文件逐一校验一致。" % len(hashes)
 
 
@@ -210,11 +260,8 @@ def setup(args):
     require(receipt["bundleID"] == BUNDLE, "安装回执的应用标识不匹配。")
     config["url"] = receipt["installationURL"]
     check_device(config)
-    source = ROOT / "source"
-    source.mkdir(parents=True)
     config["revision"] = run("git", "rev-parse", "--verify", args.revision + "^{commit}").decode().strip()
-    archive = run("git", "archive", config["revision"], "TimeWeave", "TimeWeave.xcodeproj")
-    run("/usr/bin/tar", "-xf", "-", "-C", source, input=archive)
+    export_source(config["revision"], ROOT / "source")
     shutil.copyfile(__file__, ROOT / "renewal.py")
     config["completed"] = saturday(dt.datetime.now(ZONE)).isoformat()
     save("config.json", config)
@@ -227,7 +274,7 @@ def setup(args):
     }))
 
 
-def execute(mode):
+def execute(mode, revision=None, number=None):
     config = json.loads((ROOT / "config.json").read_text())
     now = dt.datetime.now(ZONE)
     slot = saturday(now).isoformat()
@@ -238,10 +285,19 @@ def execute(mode):
     try:
         require(not (ROOT / "pending.json").exists(), "上次安装结果待核对，已暂停自动安装。")
         with tempfile.TemporaryDirectory(dir=ROOT) as folder:
-            message = renew(config, Path(folder), mode == "check")
+            work = Path(folder)
+            if mode == "upgrade":
+                candidate = prepare_upgrade(config, revision, number, work)
+                message = renew(config, work, upgrade=candidate)
+                candidate["completed"] = slot
+                activate_upgrade(config, candidate, work)
+                config = candidate
+            else:
+                message = renew(config, work, mode == "check")
         if mode != "check":
-            config["completed"] = slot
-            save("config.json", config)
+            if mode != "upgrade":
+                config["completed"] = slot
+                save("config.json", config)
             (ROOT / "pending.json").unlink()
             for old in sorted((ROOT / "backups").glob("????????-??????-??????"))[:-4]:
                 shutil.rmtree(old, ignore_errors=True)
@@ -276,6 +332,9 @@ if __name__ == "__main__":
     init.add_argument("--receipt", type=Path, required=True)
     init.add_argument("--device", required=True)
     init.add_argument("--revision", required=True)
+    upgrade = commands.add_parser("upgrade")
+    upgrade.add_argument("--revision", required=True)
+    upgrade.add_argument("--build", required=True)
     commands.add_parser("check")
     commands.add_parser("scheduled")
     if (args := parser.parse_args()).mode == "setup":
@@ -283,4 +342,6 @@ if __name__ == "__main__":
     else:
         with (ROOT / "lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            if args.mode == "upgrade":
+                raise SystemExit(execute(args.mode, args.revision, args.build))
             raise SystemExit(execute(args.mode))

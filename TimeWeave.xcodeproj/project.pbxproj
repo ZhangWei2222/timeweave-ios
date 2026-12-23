@@ -8,6 +8,15 @@
 
 /* Begin PBXBuildFile section */
 		A50000000000000000000001 /* Core/RecordQuery.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000000000000000000002; };
+		AB0000080000000000000001 /* AssistantCompare.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000080000000000000002; };
+		AB0000090000000000000001 /* AssistantAgenda.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000090000000000000002; };
+		AB0000070000000000000001 /* Core/AssistantSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000070000000000000002; };
+		AB0000060000000000000001 /* AssistantHome.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000060000000000000002; };
+		AB0000050000000000000001 /* Core/AssistantImport.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000050000000000000002; };
+		AB0000040000000000000001 /* AssistantIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000040000000000000002; };
+		AB0000030000000000000001 /* AssistantCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000030000000000000002; };
+		AB0000020000000000000001 /* AssistantActionView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000020000000000000002; };
+		AB0000010000000000000001 /* Core/AssistantAction.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000010000000000000002; };
 		A60000000000000000000001 /* RecordPeriodPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = A60000000000000000000002; };
 		A70000000000000000000001 /* RecordListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A70000000000000000000002; };
 		A40000000000000000000001 /* AccountView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A40000000000000000000002; };
@@ -37,6 +46,15 @@
 
 /* Begin PBXFileReference section */
 		A50000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/RecordQuery.swift"; sourceTree = "<group>"; };
+		AB0000080000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AssistantCompare.swift"; sourceTree = "<group>"; };
+		AB0000090000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AssistantAgenda.swift"; sourceTree = "<group>"; };
+		AB0000070000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/AssistantSession.swift"; sourceTree = "<group>"; };
+		AB0000060000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AssistantHome.swift"; sourceTree = "<group>"; };
+		AB0000050000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/AssistantImport.swift"; sourceTree = "<group>"; };
+		AB0000040000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AssistantIntents.swift"; sourceTree = "<group>"; };
+		AB0000030000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AssistantCapture.swift"; sourceTree = "<group>"; };
+		AB0000020000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AssistantActionView.swift"; sourceTree = "<group>"; };
+		AB0000010000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/AssistantAction.swift"; sourceTree = "<group>"; };
 		A60000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "RecordPeriodPicker.swift"; sourceTree = "<group>"; };
 		A70000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "RecordListView.swift"; sourceTree = "<group>"; };
 		A40000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountView.swift; sourceTree = "<group>"; };
@@ -92,6 +110,15 @@
 			isa = PBXGroup;
 			children = (
 				A50000000000000000000002,
+				AB0000080000000000000002,
+				AB0000090000000000000002,
+				AB0000070000000000000002,
+				AB0000060000000000000002,
+				AB0000050000000000000002,
+				AB0000040000000000000002,
+				AB0000030000000000000002,
+				AB0000020000000000000002,
+				AB0000010000000000000002,
 				A60000000000000000000002,
 				A70000000000000000000002,
 				A40000000000000000000002,
@@ -213,6 +240,15 @@
 			buildActionMask = 2147483647;
 			files = (
 				A50000000000000000000001,
+				AB0000080000000000000001,
+				AB0000090000000000000001,
+				AB0000070000000000000001,
+				AB0000060000000000000001,
+				AB0000050000000000000001,
+				AB0000040000000000000001,
+				AB0000030000000000000001,
+				AB0000020000000000000001,
+				AB0000010000000000000001,
 				A60000000000000000000001,
 				A70000000000000000000001,
 				A40000000000000000000001,

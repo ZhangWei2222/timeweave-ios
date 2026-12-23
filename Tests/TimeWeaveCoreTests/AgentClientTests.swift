@@ -4,6 +4,77 @@ import Network
 @testable import TimeWeaveCore
 
 final class AgentClientTests: XCTestCase, @unchecked Sendable {
+    @MainActor
+    func testAssistantHomeAndSubmissionNeverReadLedgerOrMemories() async throws {
+        let client = AgentClient(session: stubSession(), baseURL: URL(string: "https://agent.example.com")!, accessToken: "paired")
+        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "assistant-test" }, isAssistant: true) { _ in
+            XCTFail("通用会话不得创建时间快照")
+            throw AgentClientError.invalidResponse
+        }
+        StubURLProtocol.set { request in
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer paired")
+            switch (request.httpMethod, request.url?.path) {
+            case ("GET", "/v1/capabilities"):
+                return (200, Data(#"{"schema_version":1,"conversations":true,"memories":true,"assistant_chat":true,"web_search":true}"#.utf8))
+            case ("GET", "/v1/conversations"):
+                return (200, Data(#"{"schema_version":1,"conversations":[{"conversation_id":"time","title":"原会话","updated_at":"x"},{"conversation_id":"other","title":"助手","updated_at":"x","assistant_chat":true}]}"#.utf8))
+            case ("POST", "/v1/conversations"):
+                XCTAssertEqual(try requestBodyData(request), Data("{}".utf8))
+                return (201, Data(#"{"conversation_id":"c","title":"新对话","created_at":"x","updated_at":"x","revision":1,"principal_id":"remote"}"#.utf8))
+            case ("POST", "/v1/conversations/c/inputs"):
+                let body = try XCTUnwrap(JSONSerialization.jsonObject(with: requestBodyData(request)) as? [String: Any])
+                XCTAssertEqual(Set(body.keys), ["schema_version","message_id","period_days","question","timezone","web_search"])
+                XCTAssertEqual(body["period_days"] as? Int, 0)
+                XCTAssertEqual(body["question"] as? String, "查看路线")
+                XCTAssertEqual(body["timezone"] as? String, TimeZone.current.identifier)
+                XCTAssertEqual(body["web_search"] as? Bool, true)
+                let id = try XCTUnwrap(body["message_id"] as? String)
+                return (202, Data(#"{"schema_version":1,"message_id":"\#(id)","disposition":"started","turn_id":"t","conversation_revision":2}"#.utf8))
+            case ("GET", "/v1/conversations/c"):
+                return (200, Data(#"{"conversation_id":"c","title":"路线","created_at":"x","updated_at":"x","revision":3,"principal_id":"remote","messages":[{"id":"m","turn_id":"t","role":"assistant","text":"请核对","created_at":"x"}],"turns":[{"turn_id":"t","conversation_id":"c","message_id":"q","thread_id":"thread","question":"查看路线","period_days":0,"status":"completed","created_at":"x","updated_at":"x","action":{"kind":"navigate","title":"北京南站"}}]}"#.utf8))
+            default:
+                XCTFail("通用会话意外发起请求")
+                return (404, Data())
+            }
+        }
+        await model.load()
+        XCTAssertNil(model.currentConversation)
+        XCTAssertEqual(model.conversations.map(\.id), ["other"])
+        XCTAssertTrue(model.supportsWebSearch)
+        XCTAssertFalse(model.supportsMemories)
+        model.draft = "查看路线"
+        model.submit(webSearch: true)
+        for _ in 0..<200 where model.messages.isEmpty && model.error == nil {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertNil(model.error)
+        XCTAssertEqual(model.messages.last?.text, "请核对")
+        XCTAssertEqual(model.currentConversation?.turns.first?.action?.action?.title, "北京南站")
+        XCTAssertTrue(model.draft.isEmpty)
+        model.returnHome()
+        XCTAssertTrue(model.draft.isEmpty)
+        XCTAssertTrue(model.messages.isEmpty)
+    }
+
+    @MainActor
+    func testOldServiceDoesNotReceiveAssistantInputAsAnalysis() async {
+        let client = AgentClient(session: stubSession(), baseURL: URL(string: "https://agent.example.com")!, accessToken: "paired")
+        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { "legacy" }, isAssistant: true) { _ in
+            XCTFail("旧版服务不应触发助手快照")
+            throw AgentClientError.invalidResponse
+        }
+        StubURLProtocol.set { request in
+            XCTAssertEqual(request.url?.path, "/v1/capabilities")
+            return (200, Data(#"{"schema_version":1,"conversations":true,"memories":true,"analysis_entries":true}"#.utf8))
+        }
+        await model.load()
+        model.draft = "帮我写一段话"
+        XCTAssertFalse(model.canSubmit)
+        XCTAssertNotNil(model.error)
+        model.submit()
+        XCTAssertFalse(model.isSubmitting)
+    }
+
     func testRegisterLoginLogoutUseSeparateCredentialsAndPreservePassword() async throws {
         let token = String(repeating: "A", count: 43)
         let password = " 密码包含空格 12345 "
