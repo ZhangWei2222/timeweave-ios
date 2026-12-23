@@ -1,0 +1,134 @@
+"""Offline checks of the encoded shortcut graph. No device or Apple ID needed."""
+
+import json
+from pathlib import Path
+import plistlib
+import re
+import tempfile
+import unittest
+from unittest.mock import patch
+from urllib.parse import parse_qs, quote, urlsplit
+
+import make_price_shortcut as s
+
+
+TEAM = "TEAMDEMO01"
+
+
+def render(token, outputs):
+    """Resolve a text field containing at most one trailing magic variable."""
+    data = token["Value"]
+    if "attachmentsByRange" not in data:
+        return data["string"]
+    prefix = data["string"][:-1]
+    ref = data["attachmentsByRange"]["{%d, 1}" % (len(prefix.encode("utf-16-le")) // 2)]
+    return prefix + outputs[ref["OutputUUID"]]
+
+
+class PriceShortcutTests(unittest.TestCase):
+    def setUp(self):
+        self.items = [(item["WFWorkflowActionIdentifier"].removeprefix(s.ACTIONS),
+                       item["WFWorkflowActionParameters"])
+                      for item in s.workflow(TEAM)["WFWorkflowActions"]]
+
+    def test_shortcut_input_or_prompt(self):
+        condition, given, otherwise, ask, end, trim = self.items[:6]
+        self.assertEqual([x[0] for x in self.items[:6]],
+                         ["conditional", "gettext", "conditional", "ask", "conditional", "text.replace"])
+        self.assertEqual(condition[1]["WFInput"]["Variable"]["Value"], {"Type": "ExtensionInput"})
+        self.assertEqual(condition[1]["WFCondition"], 100)
+        self.assertEqual(given[1]["WFTextActionText"]["Value"]["attachmentsByRange"]["{0, 1}"],
+                         {"Type": "ExtensionInput"})
+        self.assertEqual(ask[1]["WFInputType"], "Text")
+        self.assertFalse(ask[1]["WFAllowsMultilineText"])
+        self.assertEqual(render(trim[1]["WFInput"], {end[1]["UUID"]: "商品"}), "商品")
+        self.assertEqual(otherwise[1]["GroupingIdentifier"], condition[1]["GroupingIdentifier"])
+
+    def test_encoded_urls_keep_one_query_and_json_string(self):
+        query = '纸巾 3+1包 &优惠=1#赠品%20 "💡"\\n"}&url=other://test?x=2'
+        outputs, opened = {}, []
+        for action, params in self.items:
+            key = params.get("UUID")
+            if action == "text.replace":
+                outputs[key] = query
+            elif action == "dictionary":
+                entries = params["WFItems"]["Value"]["WFDictionaryFieldValueItems"]
+                outputs[key] = {render(e["WFKey"], outputs): render(e["WFValue"], outputs)
+                                for e in entries}
+            elif action == "detect.text":
+                outputs[key] = json.dumps(outputs[params["WFInput"]["Value"]["OutputUUID"]],
+                                          ensure_ascii=False)
+            elif action == "urlencode":
+                self.assertEqual(params["WFEncodeMode"], "Encode")
+                outputs[key] = quote(render(params["WFInput"], outputs), safe="")
+            elif action == "text.match":
+                pattern = params["WFMatchTextPattern"].replace(r"\z", r"\Z")  # ICU to Python 3.9
+                self.assertRegex(render(params["text"], outputs), pattern)
+                for unsafe in ["", "a&url=x", "ab%XY", "more://link", "x#abc", "a+b"]:
+                    self.assertNotRegex(unsafe, pattern)
+            elif action == "openurl":
+                opened.append(urlsplit(render(params["WFInput"], outputs)))
+        self.assertEqual([(u.scheme, u.netloc, u.path) for u in opened], [
+            ("taobao", "s.taobao.com", ""), ("openapp.jdmobile", "virtual", ""),
+            ("pinduoduo", "yangkeduo.com", "/search_result.html")])
+        self.assertFalse(any(u.fragment for u in opened))
+        taobao, jd, pdd = [parse_qs(u.query, strict_parsing=True) for u in opened]
+        self.assertEqual(taobao, {"q": [query]})
+        self.assertEqual(pdd, {"search_key": [query]})
+        self.assertEqual(list(jd), ["params"])
+        self.assertEqual(len(jd["params"]), 1)
+        self.assertEqual(json.loads(jd["params"][0]), {
+            "des": "productList", "keyWord": query, "from": "search", "category": "jump"})
+
+    def test_capture_only_in_verified_application_and_deliver_locally(self):
+        intent, args = self.items[-1]
+        self.assertEqual(intent, "com.zhangwei2222.timeweave.CompareShoppingScreensIntent")
+        self.assertEqual(args["AppIntentDescriptor"]["TeamIdentifier"], TEAM)
+        self.assertEqual(render(args["query"], {self.items[5][1]["UUID"]: "铅笔"}), "铅笔")
+        self.assertEqual(sum(a == "takescreenshot" for a, _ in self.items), 3)
+        self.assertTrue(all(a in {"conditional", "gettext", "ask", "text.replace", "text.match",
+                                  "urlencode", "alert", "exit", "dictionary", "detect.text",
+                                  "openurl", "delay", "getcurrentapp", "takescreenshot"}
+                            for a, _ in self.items[:-1]))
+        starts = [i for i, (action, _) in enumerate(self.items) if action == "openurl"]
+        self.assertEqual(len(starts), 3)
+        for index, (key, _, bundle, _) in zip(starts, s.STORES):
+            block = self.items[index:index + 9]
+            self.assertEqual([a for a, _ in block], ["openurl", "delay", "getcurrentapp", "conditional",
+                                                    "takescreenshot", "conditional", "alert", "exit", "conditional"])
+            _, delay, app, check, _, otherwise, alert, _, end = [p for _, p in block]
+            self.assertEqual(delay["WFDelayTime"], 5)
+            self.assertEqual(app["WFVisibleAppScope"], "Current")
+            source = check["WFInput"]["Variable"]["Value"]
+            self.assertEqual(source["OutputUUID"], app["UUID"])
+            self.assertEqual(source["Aggrandizements"][0]["PropertyName"], "Bundle Identifier")
+            self.assertEqual(check["WFCondition"], 4)
+            self.assertEqual(check["WFConditionalActionString"], bundle)
+            self.assertEqual([p["WFControlFlowMode"] for p in (check, otherwise, end)], [0, 1, 2])
+            self.assertEqual(len({p["GroupingIdentifier"] for p in (check, otherwise, end)}), 1)
+            self.assertTrue(alert["WFAlertActionMessage"])
+            self.assertEqual(args[key]["Value"]["OutputUUID"], end["UUID"])
+
+    @patch("make_price_shortcut.subprocess.run")
+    def test_sign_uses_shortcut_suffix_and_no_embedded_real_team(self, run):
+        def simulate(cmd, check):
+            self.assertTrue(check)
+            self.assertEqual(cmd[:4], ["/usr/bin/shortcuts", "sign", "--mode", "anyone"])
+            source, signed = Path(cmd[5]), Path(cmd[7])
+            self.assertEqual(source.name, "时序比价.shortcut")
+            self.assertEqual(signed.suffix, ".shortcut")
+            self.assertEqual(plistlib.loads(source.read_bytes())["WFWorkflowName"], "时序比价")
+            signed.write_bytes(b"signed")
+        run.side_effect = simulate
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "时序比价.shortcut"
+            with self.assertRaises(ValueError):
+                s.sign("../bad", output)
+            s.sign(TEAM, output)
+            self.assertEqual(output.read_bytes(), b"signed")
+            self.assertEqual(list(output.parent.iterdir()), [output])
+            run.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

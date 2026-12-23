@@ -14,7 +14,8 @@ struct AIAnalysisView: View {
     @ObservedObject private var inbox = AssistantInbox.shared
     private let showRecords: () -> Void
     @State private var localProposal: LocalProposal?
-    @State private var showCompare = false
+    @State private var comparison: ShoppingRequest?
+    @AppStorage("shopping.shortcut.confirmed") private var shoppingReady = false
     @State private var showAgenda = false
     @State private var agendaTomorrow = false
     @State private var incomingDraft: String?
@@ -124,7 +125,9 @@ struct AIAnalysisView: View {
             .background(Palette.background)
             .presentationDetents([.medium, .large])
         }
-        .sheet(isPresented: $showCompare) { AssistantCompare(onCompose: importDraft) }
+        .sheet(item: $comparison) { item in
+            AssistantCompare(request: item, onCompose: importDraft).id(item.id)
+        }
         .sheet(isPresented: $showAgenda) { AssistantAgenda(tomorrow: agendaTomorrow, onCompose: importDraft) }
         .confirmationDialog("输入框里已有草稿。如何处理新内容？", isPresented: Binding(
             get: { incomingDraft != nil }, set: { if !$0 { incomingDraft = nil } }
@@ -211,7 +214,7 @@ struct AIAnalysisView: View {
                     if model.messages.isEmpty && model.blockedTurnError == nil && !analysisInProgress {
                         if model.isAssistant {
                             AssistantHome(model: model, propose: propose, compose: importDraft,
-                                          compare: { showCompare = true }, showRecords: showRecords,
+                                          compare: { comparison = ShoppingRequest() }, showRecords: showRecords,
                                           showSettings: { destination = .settings }, showAgenda: { agendaTomorrow = false; showAgenda = true }).id("home-top")
                         } else if model.error == nil {
                             if model.mode == .loading { ProgressView().padding() } else { welcome }
@@ -680,15 +683,21 @@ private extension AIAnalysisView {
     }
 
     func receiveIntent() {
-        guard model.isAssistant, inbox.pending != nil, let text = inbox.take() else { return }
+        guard model.isAssistant, let content = inbox.take() else { return }
         closeSidebar()
         destination = nil
-        showCompare = false
         showAgenda = false
         localProposal = nil
         webQuery = nil
-        if model.currentConversation != nil { model.returnHome() }
-        importDraft(text)
+        switch content {
+        case .text(let text):
+            comparison = nil
+            if model.currentConversation != nil { model.returnHome() }
+            importDraft(text)
+        case .comparison(let result):
+            shoppingReady = true
+            comparison = result
+        }
     }
 
     func propose(_ action: AssistantAction) {
@@ -702,6 +711,8 @@ private extension AIAnalysisView {
     }
 
     var trimmed: String { model.draft.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var shoppingProduct: String? { ShoppingRequest.product(in: trimmed) }
+
     var localAction: AssistantAction? {
         guard trimmed.count <= 300, !trimmed.contains("\n") else { return nil }
         return AssistantAction.parse(trimmed)
@@ -709,7 +720,19 @@ private extension AIAnalysisView {
 
     func sendAssistant() {
         composing = false
-        if let action = localAction {
+        if let product = shoppingProduct, let url = ShoppingRequest.shortcutURL(product) {
+            model.draft = ""
+            if shoppingReady {
+                UIApplication.shared.open(url) { opened in
+                    if !opened {
+                        shoppingReady = false
+                        comparison = ShoppingRequest(product: product)
+                    }
+                }
+            } else {
+                comparison = ShoppingRequest(product: product)
+            }
+        } else if let action = localAction {
             propose(action)
             model.draft = ""
         } else if ["我的日程", "今天的日程", "明天的日程", "查看安排"].contains(trimmed) {
@@ -717,7 +740,7 @@ private extension AIAnalysisView {
             showAgenda = true
             model.draft = ""
         } else if ["商品比价", "帮我比价", "比价"].contains(trimmed) {
-            showCompare = true
+            comparison = ShoppingRequest()
             model.draft = ""
         } else if ["开始计时", "停止计时", "结束计时", "时间记录"].contains(trimmed) {
             showRecords()
@@ -745,7 +768,7 @@ private extension AIAnalysisView {
                     Image(systemName: "arrow.up.circle.fill").font(.system(size: 33))
                         .frame(width: 44, height: 44)
                 }
-                .accessibilityLabel(localAction == nil ? "发送" : "预览操作")
+                .accessibilityLabel(shoppingProduct != nil ? "三家比价" : (localAction == nil ? "发送" : "预览操作"))
                 .accessibilityIdentifier("assistantSend")
                 .disabled(trimmed.isEmpty || trimmed.unicodeScalars.count > AssistantImport.maxScalars || model.isSubmitting)
             }
@@ -760,6 +783,8 @@ private extension AIAnalysisView {
                 Spacer()
                 if trimmed.unicodeScalars.count > AssistantImport.maxScalars {
                     Text("超过 12,000 字，请精简").foregroundStyle(.red)
+                } else if shoppingProduct != nil {
+                    Label("三家比价 · 本机识别", systemImage: "tag")
                 } else if localAction != nil {
                     Label("本机预览，确认后执行", systemImage: "iphone")
                 } else if model.mode == .chat {

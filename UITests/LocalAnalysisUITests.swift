@@ -3,6 +3,25 @@ import XCTest
 // Opt-in scheme. Use an isolated simulator.
 final class LocalAnalysisUITests: XCTestCase {
     @MainActor
+    func testPriceCommandOffersLocalSearchBeforeFirstShortcutRun() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments += ["--reset-ledger-for-ui-testing", "-shopping.shortcut.confirmed", "NO"]
+        app.launch()
+        let editor = app.textFields["assistantComposer"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 8))
+        editor.tap()
+        editor.typeText("帮我比价 农夫山泉 550ml 24瓶")
+        app.buttons["assistantSend"].tap()
+        let product = app.textFields["comparisonProduct"]
+        XCTAssertTrue(product.waitForExistence(timeout: 6))
+        XCTAssertEqual(product.value as? String, "农夫山泉 550ml 24瓶")
+        XCTAssertTrue(app.buttons["compareThreeStores"].isEnabled)
+        XCTAssertTrue(app.textFields["price_淘宝"].exists)
+        capture(app, "三家比价首次使用")
+    }
+
+    @MainActor
     func testAssistantOfflineProposalAndRecords() {
         continueAfterFailure = false
         let app = XCUIApplication()

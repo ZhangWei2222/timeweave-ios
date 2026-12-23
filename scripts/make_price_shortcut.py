@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Build 时序比价.shortcut on macOS. Requires Python 3.9+ and Shortcuts."""
+
+import argparse
+from pathlib import Path
+import plistlib
+import re
+import subprocess
+import tempfile
+from uuid import uuid4
+
+NAME = "时序比价"
+BUNDLE = "com.zhangwei2222.timeweave"
+INTENT = "CompareShoppingScreensIntent"
+ACTIONS = "is.workflow.actions."
+STORES = (
+    ("taobao", "淘宝", "com.taobao.taobao4iphone", "taobao://s.taobao.com?q="),
+    ("jd", "京东", "com.360buy.jdmobile", "openapp.jdmobile://virtual?params="),
+    ("pdd", "拼多多", "com.xunmeng.pinduoduo",
+     "pinduoduo://yangkeduo.com/search_result.html?search_key="),
+)
+
+
+def uid():
+    return str(uuid4()).upper()
+
+
+def attachment(variable):
+    return {"WFSerializationType": "WFTextTokenAttachment", "Value": variable}
+
+
+def text(prefix="", variable=None):
+    value = {"string": prefix}
+    if variable is not None:
+        # Shortcuts indexes text attachments by UTF-16 NSRange.
+        offset = len(prefix.encode("utf-16-le")) // 2
+        value.update(string=prefix + "\ufffc", attachmentsByRange={"{%d, 1}" % offset: variable})
+    return {"WFSerializationType": "WFTextTokenString", "Value": value}
+
+
+def jd_parameters(query):
+    # Shortcuts serializes a Dictionary to JSON when coerced to text. Never
+    # interpolate a user-controlled string into a JSON literal.
+    values = {"des": text("productList"), "keyWord": text(variable=query),
+              "from": text("search"), "category": text("jump")}
+    items = [{"WFItemType": 0, "WFKey": text(k), "WFValue": v} for k, v in values.items()]
+    return {"WFSerializationType": "WFDictionaryFieldValue",
+            "Value": {"WFDictionaryFieldValueItems": items}}
+
+
+def workflow(team):
+    if not re.fullmatch(r"[A-Z0-9]{10}", team):
+        raise ValueError("请提供 10 位开发团队标识。")
+    actions = []
+
+    def add(action, output=None, **params):
+        if output:
+            params["UUID"] = uid()
+        actions.append({"WFWorkflowActionIdentifier": ACTIONS + action,
+                        "WFWorkflowActionParameters": params})
+        if output:
+            return {"Type": "ActionOutput", "OutputName": output, "OutputUUID": params["UUID"]}
+
+    def branch(ref, condition, **params):
+        group = uid()
+        add("conditional", GroupingIdentifier=group, WFControlFlowMode=0, WFCondition=condition,
+            WFInput={"Type": "Variable", "Variable": attachment(ref)}, **params)
+        return group
+
+    def stop(message):
+        add("alert", WFAlertActionTitle=NAME, WFAlertActionMessage=message,
+            WFAlertActionCancelButtonShown=False)
+        add("exit")
+
+    def encode(ref):
+        encoded = add("urlencode", "URL Encoded Text", WFEncodeMode="Encode",
+                      WFInput=text(variable=ref))
+        # Reject delimiters or malformed percent escapes before opening any URL.
+        valid = add("text.match", "Matches", text=text(variable=encoded),
+                    WFMatchTextPattern=r"\A(?:[A-Za-z0-9._~!'()*-]|%[0-9A-Fa-f]{2})+\z")
+        invalid = branch(valid, 101)  # has no value
+        stop("无法安全编码商品名。请填写单个商品的名称和规格后重试。")
+        add("conditional", GroupingIdentifier=invalid, WFControlFlowMode=2)
+        return encoded
+
+    supplied = {"Type": "ExtensionInput"}
+    source = branch(supplied, 100)  # has any value
+    add("gettext", "Text", WFTextActionText=text(variable=supplied))
+    add("conditional", GroupingIdentifier=source, WFControlFlowMode=1)
+    add("ask", "Provided Input", WFInputType="Text", WFAllowsMultilineText=False,
+        WFAskActionPrompt="想比较哪件商品？请输入商品名、型号和规格。")
+    raw = add("conditional", "If Result", GroupingIdentifier=source, WFControlFlowMode=2)
+    query = add("text.replace", "Updated Text", WFInput=text(variable=raw),
+                WFReplaceTextFind=r"^\s+|\s+$", WFReplaceTextReplace="",
+                WFReplaceTextRegularExpression=True)
+    keyword = encode(query)
+    jd = add("dictionary", "Dictionary", WFItems=jd_parameters(query))
+    params = encode(add("detect.text", "Text", WFInput=attachment(jd)))
+
+    photos = {}
+    for key, name, bundle, prefix in STORES:
+        add("openurl", WFInput=text(prefix, params if key == "jd" else keyword),
+            **{"Show-WFInput": True})
+        add("delay", WFDelayTime=5)
+        app = add("getcurrentapp", "Current App", WFVisibleAppScope="Current")
+        app["Aggrandizements"] = [
+            {"Type": "WFPropertyVariableAggrandizement", "PropertyName": "Bundle Identifier"}
+        ]
+        # Only the positive branch may capture. A missing app, an empty
+        # identifier or a switch to another app must stop the shortcut.
+        group = branch(app, 4, WFConditionalActionString=bundle)
+        add("takescreenshot", "Screenshot")
+        add("conditional", GroupingIdentifier=group, WFControlFlowMode=1)
+        stop(f"当前前台应用不是{name}，已停止比价。请确认已安装{name}，运行中请勿切换应用。")
+        image = add("conditional", "If Result", GroupingIdentifier=group, WFControlFlowMode=2)
+        photos[key] = attachment(image)
+
+    actions.append({
+        "WFWorkflowActionIdentifier": BUNDLE + "." + INTENT,
+        "WFWorkflowActionParameters": {
+            "AppIntentDescriptor": {"BundleIdentifier": BUNDLE, "Name": "时序",
+                                    "TeamIdentifier": team, "AppIntentIdentifier": INTENT},
+            "query": text(variable=query), **photos,
+        },
+    })
+    return {
+        "WFWorkflowName": NAME,
+        "WFWorkflowMinimumClientVersionString": "900", "WFWorkflowMinimumClientVersion": 900,
+        "WFWorkflowClientVersion": "4018.0.4",
+        "WFWorkflowIcon": {"WFWorkflowIconStartColor": 2071128575, "WFWorkflowIconGlyphNumber": 59726},
+        "WFWorkflowTypes": [], "WFQuickActionSurfaces": [], "WFWorkflowImportQuestions": [],
+        "WFWorkflowHasShortcutInputVariables": True,
+        "WFWorkflowInputContentItemClasses": ["WFStringContentItem"],
+        "WFWorkflowOutputContentItemClasses": [], "WFWorkflowHasOutputFallback": False,
+        "WFWorkflowActions": actions,
+    }
+
+
+def sign(team, output):
+    output = output.expanduser().absolute()
+    if output.suffix != ".shortcut":
+        raise ValueError("输出文件需要使用 .shortcut 后缀。")
+    root = Path(__file__).resolve().parents[1]
+    if output.resolve().is_relative_to(root):
+        raise ValueError("请指定仓库以外的输出位置，避免提交个人签名文件。")
+    data = plistlib.dumps(workflow(team), fmt=plistlib.FMT_BINARY, sort_keys=False)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as directory:
+        source = Path(directory) / (NAME + ".shortcut")
+        source.write_bytes(data)
+        signed = Path(directory) / "signed.shortcut"
+        subprocess.run(["/usr/bin/shortcuts", "sign", "--mode", "anyone",
+                        "--input", str(source), "--output", str(signed)], check=True)
+        signed.replace(output)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="生成并签名 iPhone 快捷指令「时序比价」。")
+    parser.add_argument("--team", required=True, help="时序的 Apple 开发团队标识")
+    parser.add_argument("--output", required=True, type=Path, help="仓库外的时序比价.shortcut 路径")
+    args = parser.parse_args()
+    try:
+        sign(args.team, args.output)
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        parser.error(str(error))
+    print(args.output)
+
+
+if __name__ == "__main__":
+    main()

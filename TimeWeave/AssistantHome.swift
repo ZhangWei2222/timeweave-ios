@@ -33,7 +33,7 @@ struct AssistantHome: View {
             VStack(spacing: 0) {
                 row("calendar", "查看安排", detail: "今天与明天", action: showAgenda)
                 Divider().padding(.leading, 50)
-                row("tag", "商品比价", detail: "从截图提取价格", action: compare)
+                row("tag", "商品比价", detail: "三家搜索与截图识别", action: compare)
                 Divider().padding(.leading, 50)
                 row("text.bubble", "帮我回复", detail: "生成可编辑的草稿") {
                     compose("请帮我拟一条简洁自然的回复，只给出可复制的草稿。对方说：")

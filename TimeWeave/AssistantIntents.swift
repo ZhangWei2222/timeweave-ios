@@ -7,21 +7,30 @@ import UniformTypeIdentifiers
 /// the clipboard or an assistant conversation automatically.
 @MainActor
 final class AssistantInbox: ObservableObject {
-    struct Draft: Identifiable, Equatable {
+    enum Content {
+        case text(String)
+        case comparison(ShoppingRequest)
+    }
+
+    struct Draft: Identifiable {
         let id = UUID()
-        let text: String
+        let content: Content
     }
 
     static let shared = AssistantInbox()
     @Published private(set) var pending: Draft?
 
-    func take() -> String? {
+    func take() -> Content? {
         defer { pending = nil }
-        return pending?.text
+        return pending?.content
     }
 
     func offer(_ text: String) {
-        pending = Draft(text: text)
+        pending = Draft(content: .text(text))
+    }
+
+    func offer(_ comparison: ShoppingRequest) {
+        pending = Draft(content: .comparison(comparison))
     }
 }
 
@@ -58,6 +67,43 @@ struct AskAssistantScreenIntent: AppIntent {
         try Task.checkCancellation()
         AssistantInbox.shared.offer(try AssistantImport.photos([text]))
         return .result()
+    }
+}
+
+struct CompareShoppingScreensIntent: AppIntent {
+    static let title: LocalizedStringResource = "比较三家商品截图"
+    static let description = IntentDescription("本机识别淘宝、京东和拼多多三张搜索结果中的同款报价，打开时序核对。")
+    static let openAppWhenRun = true
+    @available(iOS 26.0, *) static var supportedModes: IntentModes { .foreground(.immediate) }
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
+
+    @Parameter(title: "商品和规格") var query: String
+    @Parameter(title: "淘宝", supportedTypeIdentifiers: ["public.image"]) var taobao: IntentFile
+    @Parameter(title: "京东", supportedTypeIdentifiers: ["public.image"]) var jd: IntentFile
+    @Parameter(title: "拼多多", supportedTypeIdentifiers: ["public.image"]) var pdd: IntentFile
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        guard let product = ShoppingRequest.normalized(query) else {
+            throw LedgerError("请输入 1 到 80 字的商品名和规格。")
+        }
+        var offers = [AssistantQuote]()
+        for (shop, file) in zip(ShoppingRequest.platforms, [taobao, jd, pdd]) {
+            try Task.checkCancellation()
+            do {
+                offers.append(try await Self.recognize(product, shop, file.data))
+            } catch {
+                offers.append(AssistantQuote(source: shop, terms: "图片读取失败，请重新搜索。"))
+            }
+        }
+        try Task.checkCancellation()
+        AssistantInbox.shared.offer(ShoppingRequest(product: product, offers: offers, scanned: true))
+        return .result()
+    }
+
+    @concurrent
+    private static func recognize(_ product: String, _ shop: String, _ data: Data) async throws -> AssistantQuote {
+        try ShoppingVision.quote(query: product, source: shop, data: data)
     }
 }
 

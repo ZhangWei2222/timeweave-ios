@@ -11,6 +11,9 @@
 		AB0000080000000000000001 /* AssistantCompare.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000080000000000000002; };
 		AB0000090000000000000001 /* AssistantAgenda.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000090000000000000002; };
 		AB0000070000000000000001 /* Core/AssistantSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000070000000000000002; };
+		AC0000030000000000000001 /* Core/ShoppingRequest.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0000030000000000000002; };
+		AC0000020000000000000001 /* Core/ShoppingVision.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0000020000000000000002; };
+		AC0000010000000000000001 /* Core/ShoppingComparison.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0000010000000000000002; };
 		AB0000060000000000000001 /* AssistantHome.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000060000000000000002; };
 		AB0000050000000000000001 /* Core/AssistantImport.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000050000000000000002; };
 		AB0000040000000000000001 /* AssistantIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000040000000000000002; };
@@ -49,6 +52,9 @@
 		AB0000080000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AssistantCompare.swift"; sourceTree = "<group>"; };
 		AB0000090000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AssistantAgenda.swift"; sourceTree = "<group>"; };
 		AB0000070000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/AssistantSession.swift"; sourceTree = "<group>"; };
+		AC0000030000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/ShoppingRequest.swift"; sourceTree = "<group>"; };
+		AC0000020000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/ShoppingVision.swift"; sourceTree = "<group>"; };
+		AC0000010000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/ShoppingComparison.swift"; sourceTree = "<group>"; };
 		AB0000060000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AssistantHome.swift"; sourceTree = "<group>"; };
 		AB0000050000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/AssistantImport.swift"; sourceTree = "<group>"; };
 		AB0000040000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AssistantIntents.swift"; sourceTree = "<group>"; };
@@ -113,6 +119,9 @@
 				AB0000080000000000000002,
 				AB0000090000000000000002,
 				AB0000070000000000000002,
+				AC0000030000000000000002,
+				AC0000020000000000000002,
+				AC0000010000000000000002,
 				AB0000060000000000000002,
 				AB0000050000000000000002,
 				AB0000040000000000000002,
@@ -243,6 +252,9 @@
 				AB0000080000000000000001,
 				AB0000090000000000000001,
 				AB0000070000000000000001,
+				AC0000030000000000000001,
+				AC0000020000000000000001,
+				AC0000010000000000000001,
 				AB0000060000000000000001,
 				AB0000050000000000000001,
 				AB0000040000000000000001,
