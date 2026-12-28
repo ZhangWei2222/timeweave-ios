@@ -248,6 +248,8 @@ struct AssistantAlert: Codable, Equatable, Sendable {
 final class AssistantReceipts: ObservableObject {
     enum Status: Codable, Equatable {
         case pending, done, cancelled, scheduled(AssistantAlert)
+        // The edited value itself is intentionally never persisted or returned.
+        case performed(edited: Bool, alert: AssistantAlert?)
     }
 
     static let shared = AssistantReceipts()
@@ -283,8 +285,12 @@ final class AssistantReceipts: ObservableObject {
 
     func alerts(scope: String, now: Date = Date()) -> [(key: String, alert: AssistantAlert)] {
         values.keys.compactMap { key -> (key: String, alert: AssistantAlert)? in
-            guard key.hasPrefix(scope + "."), case .scheduled(let alert) = self[key], alert.date > now else { return nil }
-            return (key, alert)
+            guard key.hasPrefix(scope + ".") else { return nil }
+            switch self[key] {
+            case .scheduled(let alert), .performed(_, .some(let alert)):
+                return alert.date > now ? (key, alert) : nil
+            default: return nil
+            }
         }.sorted { $0.alert.date < $1.alert.date }
     }
 }

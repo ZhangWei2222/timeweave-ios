@@ -12,6 +12,7 @@ from uuid import uuid4
 NAME = "时序比价"
 BUNDLE = "com.zhangwei2222.timeweave"
 INTENT = "CompareShoppingScreensIntent"
+TICKET_INTENT = "ShoppingTicketIntent"
 ACTIONS = "is.workflow.actions."
 STORES = (
     ("taobao", "淘宝", "com.taobao.taobao4iphone", "taobao://s.taobao.com?q="),
@@ -93,6 +94,16 @@ def workflow(team):
     query = add("text.replace", "Updated Text", WFInput=text(variable=raw),
                 WFReplaceTextFind=r"^\s+|\s+$", WFReplaceTextReplace="",
                 WFReplaceTextRegularExpression=True)
+    ticket = uid()
+    actions.append({
+        "WFWorkflowActionIdentifier": BUNDLE + "." + TICKET_INTENT,
+        "WFWorkflowActionParameters": {
+            "UUID": ticket,
+            "AppIntentDescriptor": {"BundleIdentifier": BUNDLE, "Name": "时序",
+                                    "TeamIdentifier": team, "AppIntentIdentifier": TICKET_INTENT},
+            "query": text(variable=query),
+        },
+    })
     keyword = encode(query)
     jd = add("dictionary", "Dictionary", WFItems=jd_parameters(query))
     params = encode(add("detect.text", "Text", WFInput=attachment(jd)))
@@ -120,7 +131,9 @@ def workflow(team):
         "WFWorkflowActionParameters": {
             "AppIntentDescriptor": {"BundleIdentifier": BUNDLE, "Name": "时序",
                                     "TeamIdentifier": team, "AppIntentIdentifier": INTENT},
-            "query": text(variable=query), **photos,
+            "query": text(variable=query),
+            "ticket": text(variable={"Type": "ActionOutput", "OutputName": "Result", "OutputUUID": ticket}),
+            **photos,
         },
     })
     return {

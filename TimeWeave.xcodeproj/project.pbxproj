@@ -11,6 +11,11 @@
 		AB0000080000000000000001 /* AssistantCompare.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000080000000000000002; };
 		AB0000090000000000000001 /* AssistantAgenda.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000090000000000000002; };
 		AB0000070000000000000001 /* Core/AssistantSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB0000070000000000000002; };
+		ADE000000000000000000001 /* Core/DeviceProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADE000000000000000000002; };
+		ADE000010000000000000001 /* Core/DeviceToolPayload.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADE000010000000000000002; };
+		ADE000020000000000000001 /* AssistantBrandUI.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADE000020000000000000002; };
+		ADE000030000000000000001 /* DeviceToolCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADE000030000000000000002; };
+		ADE000040000000000000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = ADE000040000000000000002; };
 		AC0000030000000000000001 /* Core/ShoppingRequest.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0000030000000000000002; };
 		AC0000020000000000000001 /* Core/ShoppingVision.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0000020000000000000002; };
 		AC0000010000000000000001 /* Core/ShoppingComparison.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC0000010000000000000002; };
@@ -52,6 +57,11 @@
 		AB0000080000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AssistantCompare.swift"; sourceTree = "<group>"; };
 		AB0000090000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AssistantAgenda.swift"; sourceTree = "<group>"; };
 		AB0000070000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/AssistantSession.swift"; sourceTree = "<group>"; };
+		ADE000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/DeviceProtocol.swift"; sourceTree = "<group>"; };
+		ADE000010000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/DeviceToolPayload.swift"; sourceTree = "<group>"; };
+		ADE000020000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AssistantBrandUI.swift"; sourceTree = "<group>"; };
+		ADE000030000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "DeviceToolCard.swift"; sourceTree = "<group>"; };
+		ADE000040000000000000002 = {isa = PBXFileReference; lastKnownFileType = text.xml; path = "PrivacyInfo.xcprivacy"; sourceTree = "<group>"; };
 		AC0000030000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/ShoppingRequest.swift"; sourceTree = "<group>"; };
 		AC0000020000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/ShoppingVision.swift"; sourceTree = "<group>"; };
 		AC0000010000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Core/ShoppingComparison.swift"; sourceTree = "<group>"; };
@@ -119,6 +129,11 @@
 				AB0000080000000000000002,
 				AB0000090000000000000002,
 				AB0000070000000000000002,
+				ADE000000000000000000002,
+				ADE000010000000000000002,
+				ADE000020000000000000002,
+				ADE000030000000000000002,
+				ADE000040000000000000002,
 				AC0000030000000000000002,
 				AC0000020000000000000002,
 				AC0000010000000000000002,
@@ -237,6 +252,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				ADE000040000000000000001,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -252,6 +268,10 @@
 				AB0000080000000000000001,
 				AB0000090000000000000001,
 				AB0000070000000000000001,
+				ADE000000000000000000001,
+				ADE000010000000000000001,
+				ADE000020000000000000001,
+				ADE000030000000000000001,
 				AC0000030000000000000001,
 				AC0000020000000000000001,
 				AC0000010000000000000001,

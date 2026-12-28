@@ -19,12 +19,6 @@ struct AssistantCompare: View {
     @State private var reader: Task<Void, Never>?
     @State private var reading: UUID?
     private var ranked: [AssistantQuote] { AssistantQuote.ranked(offers) }
-    private var installer: URL? {
-        guard let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
-        let file = cache.appendingPathComponent(ShoppingRequest.shortcutName + ".shortcut")
-        return FileManager.default.fileExists(atPath: file.path) ? file : nil
-    }
-
     @AppStorage("shopping.shortcut.confirmed") private var shoppingReady = false
 
     var body: some View {
@@ -44,20 +38,13 @@ struct AssistantCompare: View {
                         }
                         .accessibilityIdentifier("compareThreeStores")
                         .disabled(ShoppingRequest.shortcutURL(product) == nil || reader != nil)
-                        if let installer, !shoppingReady {
-                            ShareLink(item: installer, preview: SharePreview("时序比价")) {
-                                Label("保存「时序比价」快捷指令", systemImage: "square.and.arrow.up")
-                            }
-                            .accessibilityIdentifier("saveComparisonShortcut")
-                        }
+                        if !shoppingReady { ShoppingInstaller() }
                     }
                 } footer: {
                     if scanned {
                         Text("仅比较本次搜索首屏中匹配的报价。请核对型号、规格、优惠条件和运费。尚未匹配的候选价可点选补充。")
-                    } else if !shoppingReady, installer != nil {
-                        Text("首次使用请点「保存」并选「存储到文件」，在「文件」里轻点时序比价.shortcut，按原名添加。返回这里输入商品和规格，点「自动查三家」。运行时会临时截取购物页面，请勿切换应用。")
                     } else if shoppingReady {
-                        Text("也可以直接对时序说「比价」加商品名和规格。运行时会临时截取三家购物页面，请勿切换应用。")
+                        Text("运行时临时截取三家购物页面并在本机识别。请保持屏幕解锁，不要切换应用。")
                     } else {
                         Text("首次使用先添加「时序比价」快捷指令。运行时会在淘宝、京东和拼多多搜索并临时截屏，请勿切换页面。也可手填报价或选图。")
                     }
@@ -72,7 +59,7 @@ struct AssistantCompare: View {
                                     Text("¥" + money(price)).monospacedDigit()
                                     Text(price == lowest ? "最低" : "+" + money(price - lowest))
                                         .font(.caption.weight(.medium))
-                                        .foregroundStyle(price == lowest ? Palette.accent : .secondary)
+                                        .foregroundStyle(price == lowest ? AssistantTheme.accent : .secondary)
                                 }
                             }
                         }
@@ -154,6 +141,42 @@ struct AssistantCompare: View {
     }
 }
 
+/// The installer is supplied by the owner, never by the model or conversation.
+/// A release can embed an Apple sharing URL; personal builds can use a signed file.
+struct ShoppingInstaller: View {
+    private var link: URL? {
+        guard let text = Bundle.main.object(forInfoDictionaryKey: "TimeWeaveShortcutLink") as? String,
+              text.range(of: #"^https://(?:www\.)?icloud\.com/shortcuts/[a-zA-Z0-9]+$"#,
+                         options: .regularExpression) != nil else { return nil }
+        return URL(string: text)
+    }
+
+    private var file: URL? {
+        if let bundled = Bundle.main.url(forResource: ShoppingRequest.shortcutName, withExtension: "shortcut") {
+            return bundled
+        }
+        guard let cache = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        let item = cache.appendingPathComponent(ShoppingRequest.shortcutName + ".shortcut")
+        return FileManager.default.fileExists(atPath: item.path) ? item : nil
+    }
+
+    var body: some View {
+        if let link {
+            Link(destination: link) { Label("启用手机比价", systemImage: "plus.app") }
+            Text("请在系统中添加「时序比价」，回来后直接查价。").font(.footnote).foregroundStyle(.secondary)
+        } else if let file {
+            ShareLink(item: file, preview: SharePreview("时序比价")) {
+                Label("添加「时序比价」", systemImage: "square.and.arrow.up")
+            }.accessibilityIdentifier("saveComparisonShortcut")
+            Text("请在系统中打开签名文件并按原名添加。若没有直接打开选项，请存储到“文件”，再轻点该文件。")
+                .font(.footnote).foregroundStyle(.secondary)
+        } else {
+            Text("如果尚未添加「时序比价」，本机缺少安装文件。请先使用随 App 提供的签名快捷指令。")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+}
+
 private struct QuotePicker: View {
     let ready: (PhotosPickerItem) -> Void
     @State private var item: PhotosPickerItem?
@@ -165,5 +188,154 @@ private struct QuotePicker: View {
             item = nil
             ready(next)
         }
+    }
+}
+
+private extension AnalysisServiceSettings {
+    var shoppingAccount: String {
+        LedgerScope(origin: remoteAddress, accountID: accountID ?? "remote").cacheName
+    }
+}
+
+/// Only a verified run may grant this permission. The home menu can revoke it.
+struct ShoppingAutoRunToggle: View {
+    @EnvironmentObject private var service: AnalysisServiceSettings
+    @AppStorage("shopping.authorized.ticket.v1") private var approvedAccount = ""
+
+    var body: some View {
+        if approvedAccount == service.shoppingAccount {
+            Button {
+                approvedAccount = ""
+                DeviceUserInput.shared.clear()
+            } label: {
+                Label("关闭自动查价", systemImage: "hand.raised")
+            }.accessibilityIdentifier("shoppingDisableAuto")
+        }
+    }
+}
+
+struct ShoppingOperation: View {
+    let scope: String
+    let product: String
+    let turn: ConversationTurn
+    @Binding var comparison: ShoppingRequest?
+    let finish: (DeviceResult.Status, String) -> Void
+
+    @EnvironmentObject private var service: AnalysisServiceSettings
+    @Environment(\.scenePhase) private var phase
+    @AppStorage("shopping.authorized.ticket.v1") private var approvedAccount = ""
+    @AppStorage("shopping.shortcut.confirmed") private var ready = false
+    @State private var optIn = false
+    @State private var waiting = false
+    @State private var failure: String?
+    @State private var showSetup = false
+
+    var body: some View {
+        Text(product).font(.body).fixedSize(horizontal: false, vertical: true)
+            .task { startIfAuthorized() }
+        if let returned = comparison, let handoff = AssistantInbox.shared.shopping,
+           handoff.matches(returned, scope: scope),
+           let quotes = DeviceToolPayload.checkedQuotes(returned, query: product) {
+            quoteReview(quotes, verified: handoff.verified)
+        } else if waiting {
+            ProgressView("正在等待手机返回搜索结果…")
+            Text("请保持屏幕解锁。若系统提示找不到快捷指令或运行中断，可返回安装或重试。")
+                .font(.footnote).foregroundStyle(.secondary)
+            Button("没有返回结果") { interrupted() }
+                .task {
+                    try? await Task.sleep(for: .seconds(180))
+                    if !Task.isCancelled, waiting { interrupted() }
+                }
+        } else {
+            Text("快捷指令将在淘宝、京东、拼多多搜索，并在本机临时截屏。仅回传各平台的匹配标价和核对提示。")
+                .font(.footnote).foregroundStyle(.secondary)
+            if let failure { Text(failure).foregroundStyle(.secondary).font(.footnote) }
+            if !ready || showSetup { ShoppingInstaller() }
+            else { Button("重新添加快捷指令") { showSetup = true }.font(.footnote) }
+            if approvedAccount == service.shoppingAccount {
+                ShoppingAutoRunToggle()
+            } else {
+                Toggle("以后自动查三家", isOn: $optIn)
+                    .accessibilityIdentifier("shoppingOptIn")
+                Text("新版快捷指令验证通过后，允许当前账号在你直接提出比价请求时自动搜索、临时截屏并回传匹配报价。可在首页「手机能力」关闭。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            Button(failure == nil ? "查三家并分析" : "重新查询") { launch() }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("deviceStartShopping")
+        }
+        Button("跳过本次查价") {
+            AssistantInbox.shared.endShopping(scope: scope)
+            finish(.declined, "用户跳过本次查询，没有获得三家可核实的报价。请勿自动重试。")
+        }
+    }
+
+    @ViewBuilder
+    private func quoteReview(_ quotes: [DeviceToolPayload.Quote], verified: Bool) -> some View {
+        ForEach(quotes, id: \.source) { quote in
+            HStack {
+                Text(quote.source)
+                Spacer()
+                if let amount = quote.price { Text("¥" + amount).monospacedDigit() }
+                else { Text(quote.note).foregroundStyle(.secondary).font(.footnote) }
+            }
+        }
+        if verified {
+            ProgressView("正在核对报价…")
+                .task {
+                    guard !Task.isCancelled else { return }
+                    if optIn, quotes.contains(where: { $0.price != nil }) { approvedAccount = service.shoppingAccount }
+                    submit(quotes)
+                }
+        } else {
+            Text("旧版快捷指令没有任务标记。请核对以上搜索首屏标价，确认属于本次查询后再交给助手。")
+                .font(.footnote).foregroundStyle(.secondary)
+                .onAppear { revoke() }
+            Button("确认并分析") { submit(quotes) }.buttonStyle(.borderedProminent)
+            Button("重新查询") { launch() }
+        }
+    }
+
+    private func startIfAuthorized() {
+        let scope = service.remoteAddress + "#" + (service.accountID ?? "remote") + "#" + String(service.revision)
+        guard DeviceUserInput.shared.consume(id: turn.messageID, question: turn.question, scope: scope),
+              ready, approvedAccount == service.shoppingAccount, phase == .active,
+              UIApplication.shared.applicationState == .active, !Task.isCancelled,
+              !waiting, comparison == nil, turn.steeredInputs.isEmpty, turn.deviceSteps.isEmpty,
+              ShoppingHandoff.permitsAutomaticLaunch(question: turn.question, product: product)
+        else { return }
+        launch()
+    }
+
+    private func revoke() {
+        if approvedAccount == service.shoppingAccount { approvedAccount = "" }
+    }
+
+    private func submit(_ quotes: [DeviceToolPayload.Quote]) {
+        AssistantInbox.shared.endShopping(scope: scope)
+        guard let output = DeviceToolPayload.json(quotes) else {
+            finish(.failed, "本机未能读取本次搜索结果。")
+            return
+        }
+        finish(quotes.contains(where: { $0.price != nil }) ? .succeeded : .failed, output)
+    }
+
+    private func launch() {
+        guard let url = ShoppingRequest.shortcutURL(product) else { return }
+        comparison = nil
+        waiting = true
+        failure = nil
+        AssistantInbox.shared.beginShopping(scope: scope, product: product)
+        UIApplication.shared.open(url) { opened in
+            if !opened { interrupted() }
+        }
+    }
+
+    private func interrupted() {
+        AssistantInbox.shared.endShopping(scope: scope)
+        revoke()
+        waiting = false
+        showSetup = true
+        failure = "未收到结果。请检查「时序比价」是否已添加、应用是否已安装或登录。"
     }
 }

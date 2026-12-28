@@ -85,10 +85,15 @@ class PriceShortcutTests(unittest.TestCase):
         self.assertEqual(intent, "com.zhangwei2222.timeweave.CompareShoppingScreensIntent")
         self.assertEqual(args["AppIntentDescriptor"]["TeamIdentifier"], TEAM)
         self.assertEqual(render(args["query"], {self.items[5][1]["UUID"]: "铅笔"}), "铅笔")
+        claim, request = self.items[6]
+        self.assertEqual(claim, "com.zhangwei2222.timeweave.ShoppingTicketIntent")
+        self.assertEqual(request["query"], args["query"])
+        self.assertEqual(render(args["ticket"], {request["UUID"]: "opaque"}), "opaque")
+        self.assertNotIn(request["UUID"], json.dumps(self.items[7:-1]))
         self.assertEqual(sum(a == "takescreenshot" for a, _ in self.items), 3)
         self.assertTrue(all(a in {"conditional", "gettext", "ask", "text.replace", "text.match",
                                   "urlencode", "alert", "exit", "dictionary", "detect.text",
-                                  "openurl", "delay", "getcurrentapp", "takescreenshot"}
+                                  "openurl", "delay", "getcurrentapp", "takescreenshot", claim}
                             for a, _ in self.items[:-1]))
         starts = [i for i, (action, _) in enumerate(self.items) if action == "openurl"]
         self.assertEqual(len(starts), 3)

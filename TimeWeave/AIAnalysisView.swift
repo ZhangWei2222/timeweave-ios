@@ -8,6 +8,7 @@ struct AIAnalysisView: View {
     @ObservedObject private var service: AnalysisServiceSettings
     @EnvironmentObject private var reviews: DailyReviewCenter
     @EnvironmentObject private var store: TimeStore
+    @Environment(\.scenePhase) private var scenePhase
     @State private var destination: ChatDestination?
     @State private var sidebarOpen = false
     @FocusState private var composing: Bool
@@ -15,10 +16,13 @@ struct AIAnalysisView: View {
     private let showRecords: () -> Void
     @State private var localProposal: LocalProposal?
     @State private var comparison: ShoppingRequest?
+    @State private var deviceComparison: ShoppingRequest?
+    @State private var showReplyTools = false
     @AppStorage("shopping.shortcut.confirmed") private var shoppingReady = false
     @State private var showAgenda = false
     @State private var agendaTomorrow = false
     @State private var incomingDraft: String?
+    @State private var directDraft: String?
     @State private var hiddenActions: Set<String> = []
     @State private var webQuery: String?
     @State private var connectionAlert = false
@@ -33,8 +37,21 @@ struct AIAnalysisView: View {
         self.showRecords = showRecords
         self.service = service
         _model = StateObject(wrappedValue: AIChatViewModel(
-            clientProvider: { try service.makeClient() },
-            serviceScope: { service.remoteAddress + "#" + (service.accountID ?? "remote") },
+            clientProvider: {
+#if DEBUG && targetEnvironment(simulator) && TIMEWEAVE_AGENT_INTEGRATION
+                // Explicit integration build only. No Keychain, saved server or live ledger.
+                let flags = ProcessInfo.processInfo.arguments
+                if flags.contains("--reset-ledger-for-ui-testing"), flags.contains("--test-agent-loop"),
+                   let url = URL(string: "http://127.0.0.1:18791") {
+                    return AgentClient(baseURL: url)
+                }
+#endif
+                return try service.makeClient()
+            },
+            serviceScope: {
+                service.remoteAddress + "#" + (service.accountID ?? "remote")
+                    + (isAssistant ? "#" + String(describing: service.revision) : "")
+            },
             period: period, conversationID: conversationID, isAssistant: isAssistant
         ) { range in
             guard !isAssistant, store.loadError == nil else { throw LedgerError("无法使用时间记录。") }
@@ -45,11 +62,18 @@ struct AIAnalysisView: View {
     var body: some View {
         ZStack(alignment: .leading) {
             VStack(spacing: 0) {
+                if model.isAssistant { assistantHeader }
                 timeline
-                Divider()
-                if model.isAssistant { assistantComposer } else { composer }
+                if !assistantHomeVisible {
+                    Divider()
+                    if model.isAssistant { assistantComposer } else { composer }
+                }
             }
-            .background(Palette.background)
+            .background {
+                if assistantHomeVisible { AssistantTheme.sky }
+                else if model.isAssistant { AssistantTheme.surface.ignoresSafeArea() }
+                else { Palette.background }
+            }
             .accessibilityHidden(sidebarOpen)
             if sidebarOpen {
                 Color.black.opacity(0.26).ignoresSafeArea().onTapGesture { closeSidebar() }
@@ -69,23 +93,18 @@ struct AIAnalysisView: View {
         }
         .navigationTitle(model.currentConversation.flatMap { $0.title == "新对话" ? nil : $0.title } ?? (model.isAssistant ? "时序助手" : "AI 助手"))
         .navigationBarTitleDisplayMode(.inline)
-        .toolbar(sidebarOpen ? .hidden : .visible, for: .navigationBar, .tabBar)
+        .tint(model.isAssistant ? AssistantTheme.accent : Palette.accent)
+        .toolbar(sidebarOpen || model.isAssistant ? .hidden : .visible, for: .navigationBar)
+        .toolbar(sidebarOpen || (model.isAssistant && !assistantHomeVisible) ? .hidden : .visible, for: .tabBar)
         .toolbar {
-            ToolbarItem(placement: .navigationBarLeading) {
-                Button {
-                    composing = false
-                    withAnimation(.easeOut(duration: 0.2)) { sidebarOpen.toggle() }
-                } label: {
-                    Label("对话与设置", systemImage: "sidebar.left")
-                }.accessibilityIdentifier("analysisConversations")
-            }
-            if model.isAssistant && model.currentConversation == nil {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button { destination = .settings } label: {
-                        Label("账号与服务", systemImage: "person.crop.circle")
-                    }
+            if !model.isAssistant {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button(action: openSidebar) {
+                        Label("对话与设置", systemImage: "sidebar.left")
+                    }.accessibilityIdentifier("analysisConversations")
                 }
-            } else if model.mode == .chat {
+            }
+            if !model.isAssistant && model.mode == .chat {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
                         closeSidebar()
@@ -146,18 +165,32 @@ struct AIAnalysisView: View {
         .onChange(of: model.currentConversation?.id) { _ in
             webQuery = nil
             hiddenActions = []
+            showReplyTools = false
+            directDraft = nil
         }
+        .onChange(of: model.pendingDeviceCall?.id) { _ in deviceComparison = nil }
         .onChange(of: model.currentConversation) { item in
             if let item, item.reviewDate != nil, item.turns.first?.status == .completed { reviews.markRead(item.id) }
         }
         .onChange(of: reviews.deletedConversationID) { id in
             if let id { Task { await model.conversationDeleted(id: id) } }
         }
-        .onDisappear { model.cancelPolling() }
+        .onChange(of: scenePhase) { phase in
+            if model.isAssistant && phase == .background { DeviceUserInput.shared.clear() }
+        }
+        .onDisappear {
+            if model.isAssistant { DeviceUserInput.shared.clear() }
+            model.cancelPolling()
+        }
     }
 
     private func closeSidebar() {
         withAnimation(.easeOut(duration: 0.2)) { sidebarOpen = false }
+    }
+
+    private func openSidebar() {
+        composing = false
+        withAnimation(.easeOut(duration: 0.2)) { sidebarOpen = true }
     }
 
     private var welcome: some View {
@@ -205,20 +238,32 @@ struct AIAnalysisView: View {
         }.buttonStyle(.plain).accessibilityIdentifier(id)
     }
 
-    private var analysisInProgress: Bool { model.isObserving || model.isSubmitting }
+    private var analysisInProgress: Bool {
+        model.isObserving || model.isSubmitting || model.pendingDeviceCall != nil
+    }
+
+    private var assistantHomeVisible: Bool {
+        model.isAssistant && model.currentConversation == nil && !analysisInProgress
+    }
+
+    private var activeTurn: ConversationTurn? {
+        guard let item = model.currentConversation, let active = item.activeTurnID else { return nil }
+        return item.turns.first { $0.id == active }
+    }
 
     private var timeline: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 12) {
-                    if model.messages.isEmpty && model.blockedTurnError == nil && !analysisInProgress {
-                        if model.isAssistant {
-                            AssistantHome(model: model, propose: propose, compose: importDraft,
-                                          compare: { comparison = ShoppingRequest() }, showRecords: showRecords,
-                                          showSettings: { destination = .settings }, showAgenda: { agendaTomorrow = false; showAgenda = true }).id("home-top")
-                        } else if model.error == nil {
-                            if model.mode == .loading { ProgressView().padding() } else { welcome }
-                        }
+                    if assistantHomeVisible {
+                        AssistantHome(model: model, composing: composing, propose: propose, compose: importDraft,
+                                      compare: { comparison = ShoppingRequest() }, showRecords: showRecords,
+                                      showSettings: { destination = .settings },
+                                      showAgenda: { agendaTomorrow = false; showAgenda = true },
+                                      showConversations: openSidebar) { assistantComposer }.id("home-top")
+                    } else if !model.isAssistant && model.messages.isEmpty && model.blockedTurnError == nil
+                                && !analysisInProgress && model.error == nil {
+                        if model.mode == .loading { ProgressView().padding() } else { welcome }
                     }
                     ForEach(model.messages) { message in
                         messageBubble(message)
@@ -235,7 +280,9 @@ struct AIAnalysisView: View {
                             }
                         }
                     }
-                    if analysisInProgress {
+                    if analysisInProgress && model.isAssistant {
+                        assistantProgress.id("assistant-progress")
+                    } else if analysisInProgress {
                         if let item = model.currentConversation, let active = item.activeTurnID,
                            let turn = item.turns.first(where: { $0.id == active }),
                            item.reviewDate == nil || turn.id != item.turns.first?.id {
@@ -275,38 +322,54 @@ struct AIAnalysisView: View {
                     }
                     Color.clear.frame(height: 1).id("chat-bottom")
                 }
-                .padding(16)
+                .padding(.horizontal, 16)
+                .padding(.top, assistantHomeVisible ? 0 : 16)
+                .padding(.bottom, 16)
             }
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: model.messages.last?.id) { id in
                 if id != nil { proxy.scrollTo("chat-bottom", anchor: .bottom) }
                 else { proxy.scrollTo("home-top", anchor: .top) }
             }
-            .onChange(of: analysisInProgress) { _ in proxy.scrollTo("chat-bottom", anchor: .bottom) }
+            .onChange(of: analysisInProgress) { _ in
+                if assistantHomeVisible { proxy.scrollTo("home-top", anchor: .top) }
+                else { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+            }
+            .onChange(of: model.pendingDeviceCall?.id) { id in
+                if id != nil { proxy.scrollTo("assistant-progress", anchor: .bottom) }
+            }
+            .onChange(of: assistantHomeVisible) { visible in
+                if visible { proxy.scrollTo("home-top", anchor: .top) }
+            }
             .onChange(of: composing) { typing in
-                if typing && !model.messages.isEmpty { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+                if typing && assistantHomeVisible { proxy.scrollTo("home-top", anchor: .top) }
+                else if typing && !model.messages.isEmpty { proxy.scrollTo("chat-bottom", anchor: .bottom) }
             }
             .accessibilityIdentifier("analysisTimeline")
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func messageBubble(_ message: ChatMessage) -> some View {
+    @ViewBuilder private func messageBubble(_ message: ChatMessage) -> some View {
+        if model.isAssistant {
+            if message.role == .user {
+                outgoing(message.text)
+            } else {
+                assistantAnswer(message)
+            }
+        } else {
+            legacyBubble(message)
+        }
+    }
+
+    private func legacyBubble(_ message: ChatMessage) -> some View {
         HStack {
             if message.role == .user { Spacer(minLength: 48) }
             VStack(alignment: .leading, spacing: 6) {
-                Text(message.role == .user ? "你" : (model.isAssistant ? "时序助手" : "TimeWeave"))
+                Text(message.role == .user ? "你" : "TimeWeave")
                     .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 Text(message.role == .assistant ? ChatFormatting.answer(message.text) : AttributedString(message.text))
                     .lineSpacing(3).textSelection(.enabled)
                 if message.role == .assistant {
-                    if model.isAssistant {
-                        HStack {
-                            Button { UIPasteboard.general.string = message.text } label: {
-                                Label("复制", systemImage: "doc.on.doc")
-                            }
-                            ShareLink(item: message.text) { Label("分享", systemImage: "square.and.arrow.up") }
-                        }.font(.caption).padding(.top, 5)
-                    }
                     if let changes = model.currentConversation?.turns.first(where: { $0.id == message.turnID })?.memoryChanges {
                         ForEach(changes) { change in
                             Label(change.status == .active ? "已记住：\(change.text)" : "待你确认：\(change.text)",
@@ -334,7 +397,7 @@ struct AIAnalysisView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("立即发送") { Task { await model.steer(turn) } }
+                    Button(model.isAssistant ? "补充本轮" : "立即发送") { Task { await model.steer(turn) } }
                         .buttonStyle(.bordered)
                         .disabled(!model.canSteer(turn) || model.steeringTurnIDs.contains(turn.id))
                 }
@@ -670,6 +733,147 @@ private struct PairingCodeScanner: UIViewControllerRepresentable {
 }
 
 private extension AIAnalysisView {
+    var assistantHeader: some View {
+        HStack(spacing: 9) {
+            if assistantHomeVisible {
+                AssistantMark()
+            } else {
+                Button {
+                    composing = false
+                    model.returnHome()
+                } label: {
+                    Image(systemName: "chevron.left").font(.body.bold()).frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("返回助手首页")
+                .accessibilityIdentifier("assistantBack")
+            }
+            Text("时序助手").font(assistantHomeVisible ? .title2.bold() : .headline)
+                .lineLimit(1).minimumScaleFactor(0.8).accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 0)
+            Button(action: openSidebar) {
+                if assistantHomeVisible {
+                    Label("会话", systemImage: "clock.arrow.circlepath")
+                        .padding(.horizontal, 14).padding(.vertical, 9)
+                        .background(AssistantTheme.panel, in: Capsule())
+                } else {
+                    Image(systemName: "clock.arrow.circlepath").font(.body).frame(width: 44, height: 44)
+                }
+            }
+            .accessibilityLabel("会话与设置")
+            .accessibilityIdentifier("analysisConversations")
+            if !assistantHomeVisible {
+                Button {
+                    composing = false
+                    Task { await model.newConversation() }
+                } label: {
+                    Label("新会话", systemImage: "square.and.pencil")
+                        .frame(minHeight: 44)
+                }.accessibilityIdentifier("newAnalysisConversation")
+            }
+        }
+        .font(.subheadline.weight(.medium))
+        .buttonStyle(.plain)
+        .foregroundStyle(AssistantTheme.ink)
+        .padding(.leading, assistantHomeVisible ? 18 : 4).padding(.trailing, 16)
+        .padding(.vertical, 6)
+    }
+
+    var assistantByline: some View {
+        HStack(spacing: 8) {
+            AssistantMark(size: 25)
+            Text("时序助手").font(.subheadline.weight(.semibold))
+        }
+    }
+
+    func outgoing(_ text: String) -> some View {
+        HStack {
+            Spacer(minLength: 30)
+            Text(text).lineSpacing(4).textSelection(.enabled)
+                .foregroundStyle(.white).padding(.horizontal, 16).padding(.vertical, 13)
+                .background(AssistantTheme.action, in: RoundedRectangle(cornerRadius: 19))
+        }
+        .accessibilityIdentifier("userMessage")
+    }
+
+    func assistantAnswer(_ message: ChatMessage) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            assistantByline
+            if let turn = model.currentConversation?.turns.first(where: { $0.id == message.turnID }) {
+                deviceSteps(turn)
+            }
+            Text(ChatFormatting.answer(message.text)).lineSpacing(4).textSelection(.enabled)
+            HStack(spacing: 20) {
+                Button { UIPasteboard.general.string = message.text } label: {
+                    Label("复制", systemImage: "doc.on.doc")
+                }
+                ShareLink(item: message.text) { Label("分享", systemImage: "square.and.arrow.up") }
+            }.font(.footnote.weight(.medium)).foregroundStyle(AssistantTheme.muted)
+        }
+        .foregroundStyle(AssistantTheme.ink)
+        .frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
+        .accessibilityElement(children: .contain).accessibilityIdentifier("assistantMessage")
+    }
+
+    var assistantProgress: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if let turn = activeTurn {
+                if !model.messages.contains(where: { $0.turnID == turn.id && $0.role == .user }) {
+                    outgoing(turn.question)
+                }
+                ForEach(turn.steeredInputs, id: \.messageID) { entry in outgoing(entry.question) }
+            } else if model.isSubmitting && !trimmed.isEmpty {
+                outgoing(trimmed)
+            }
+            HStack {
+                assistantByline
+                Spacer()
+                if activeTurn != nil {
+                    Button("停止") { Task { await model.cancelActiveTurn() } }
+                        .font(.subheadline).disabled(model.cancelling)
+                        .accessibilityIdentifier("assistantStop")
+                }
+            }
+            if let turn = activeTurn { deviceSteps(turn) }
+            if let turn = activeTurn, let call = model.pendingDeviceCall {
+                DeviceToolCard(call: call, scope: receiptID(turn), comparison: $deviceComparison, turn: turn) { result in
+                    try await model.submitDeviceResult(result, for: turn)
+                }
+                .id(receiptID(turn) + "#" + call.id)
+            } else {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text(progressLabel).font(.subheadline).foregroundStyle(AssistantTheme.muted)
+                }
+            }
+        }
+        .padding(.vertical, 6)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("analysisPending")
+    }
+
+    @ViewBuilder func deviceSteps(_ turn: ConversationTurn) -> some View {
+        if !turn.deviceSteps.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(turn.deviceSteps, id: \.id) { step in
+                    let success = step.status == "succeeded"
+                    HStack(spacing: 8) {
+                        Image(systemName: success ? "checkmark.circle.fill" : "exclamationmark.circle")
+                            .foregroundStyle(success ? Color.green : Color.orange)
+                            .accessibilityHidden(true)
+                        Text(step.label)
+                        Spacer(minLength: 6)
+                        Text(step.outcome)
+                            .foregroundStyle(AssistantTheme.muted)
+                    }.accessibilityElement(children: .combine)
+                    if step.name == "device_status", success { DeviceStorageRow() }
+                }
+            }
+            .font(.subheadline)
+            .padding(14)
+            .background(AssistantTheme.soft, in: RoundedRectangle(cornerRadius: 16))
+        }
+    }
+
     var progressLabel: String {
         if model.isSubmitting { return "正在提交…" }
         if let item = model.currentConversation,
@@ -696,7 +900,14 @@ private extension AIAnalysisView {
             importDraft(text)
         case .comparison(let result):
             shoppingReady = true
-            comparison = result
+            if let turn = activeTurn, let call = model.pendingDeviceCall,
+               call.name == "search_products",
+               call.arguments.query?.trimmingCharacters(in: .whitespacesAndNewlines) == result.product,
+               inbox.shopping?.matches(result, scope: receiptID(turn) + "#" + call.id) == true {
+                deviceComparison = result
+            } else {
+                comparison = result
+            }
         }
     }
 
@@ -706,8 +917,27 @@ private extension AIAnalysisView {
     }
 
     func importDraft(_ text: String) {
+        directDraft = nil
         if model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { model.draft = text }
         else { incomingDraft = text }
+    }
+
+    /// Documents, screen text, intent input and restored drafts must stay manual,
+    /// even if the user edits them before submitting the request.
+    var typedDraft: Binding<String> {
+        Binding(get: { model.draft }, set: { text in
+            directDraft = (model.draft.isEmpty || directDraft == model.draft) ? text : nil
+            model.draft = text
+        })
+    }
+
+    func importDictation(_ text: String) {
+        if trimmed.isEmpty {
+            directDraft = text
+            model.draft = text
+        } else {
+            importDraft(text)
+        }
     }
 
     var trimmed: String { model.draft.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -719,8 +949,17 @@ private extension AIAnalysisView {
     }
 
     func sendAssistant() {
+        defer { directDraft = nil }
         composing = false
-        if let product = shoppingProduct, let url = ShoppingRequest.shortcutURL(product) {
+        showReplyTools = false
+        if ["开始计时", "停止计时", "结束计时", "时间记录"].contains(trimmed) {
+            showRecords()
+            model.draft = ""
+        } else if model.supportsDeviceTools && model.mode == .chat {
+            // An upgraded server decides which tools to call and when to resume.
+            // Keep the local grammar only for offline use and older servers.
+            if model.canSubmit { model.submit(direct: directDraft == model.draft) } else { connectionAlert = true }
+        } else if let product = shoppingProduct, let url = ShoppingRequest.shortcutURL(product) {
             model.draft = ""
             if shoppingReady {
                 UIApplication.shared.open(url) { opened in
@@ -742,9 +981,6 @@ private extension AIAnalysisView {
         } else if ["商品比价", "帮我比价", "比价"].contains(trimmed) {
             comparison = ShoppingRequest()
             model.draft = ""
-        } else if ["开始计时", "停止计时", "结束计时", "时间记录"].contains(trimmed) {
-            showRecords()
-            model.draft = ""
         } else if model.canSubmit {
             model.submit()
         } else {
@@ -757,44 +993,15 @@ private extension AIAnalysisView {
             if !model.queuedTurns.isEmpty {
                 ScrollView { queuedMessageRows }.frame(maxHeight: 106)
             }
-            AssistantCaptureBar(onImport: importDraft)
-                .id("\(service.revision)-\(model.currentConversation?.id ?? "home")")
-            HStack(alignment: .bottom, spacing: 6) {
-                TextField("说说你想做的事…", text: $model.draft, axis: .vertical)
-                    .lineLimit(1...5).focused($composing)
-                    .padding(.vertical, 10).padding(.leading, 12)
-                    .accessibilityIdentifier("assistantComposer")
-                Button(action: sendAssistant) {
-                    Image(systemName: "arrow.up.circle.fill").font(.system(size: 33))
-                        .frame(width: 44, height: 44)
-                }
-                .accessibilityLabel(shoppingProduct != nil ? "三家比价" : (localAction == nil ? "发送" : "预览操作"))
-                .accessibilityIdentifier("assistantSend")
-                .disabled(trimmed.isEmpty || trimmed.unicodeScalars.count > AssistantImport.maxScalars || model.isSubmitting)
+            if assistantHomeVisible {
+                entryCard
+            } else {
+                replyBar
             }
-            .background(Palette.background, in: RoundedRectangle(cornerRadius: 19))
-            HStack {
-                Button {
-                    composing = false
-                    webQuery = trimmed
-                } label: {
-                    Label("联网搜索", systemImage: "globe").font(.caption.weight(.medium))
-                }.accessibilityIdentifier("assistantWebSearch")
-                Spacer()
-                if trimmed.unicodeScalars.count > AssistantImport.maxScalars {
-                    Text("超过 12,000 字，请精简").foregroundStyle(.red)
-                } else if shoppingProduct != nil {
-                    Label("三家比价 · 本机识别", systemImage: "tag")
-                } else if localAction != nil {
-                    Label("本机预览，确认后执行", systemImage: "iphone")
-                } else if model.mode == .chat {
-                    Text("云端问答 · 不附带时间记录")
-                } else {
-                    Text("可使用本机工具")
-                }
-            }.font(.caption).foregroundStyle(.secondary).padding(.horizontal, 4).padding(.top, 2)
+            if trimmed.unicodeScalars.count > AssistantImport.maxScalars {
+                Text("超过 12,000 字，请精简").font(.caption).foregroundStyle(.red)
+            }
         }
-        .padding(.horizontal, 14).padding(.vertical, 9).background(Palette.card)
         .alert("连接助手服务", isPresented: $connectionAlert) {
             Button("账号与服务") { destination = .settings }
             Button("重新连接") { Task { await model.load() } }
@@ -807,7 +1014,10 @@ private extension AIAnalysisView {
             if (1...400).contains(query.unicodeScalars.count) {
                 if model.supportsWebSearch && model.canSubmit {
                     Button("搜索并整理") {
-                        if query == trimmed { model.submit(webSearch: true) }
+                        if query == trimmed {
+                            directDraft = nil
+                            model.submit(webSearch: true)
+                        }
                     }
                 }
                 Button("在浏览器中搜索") {
@@ -822,5 +1032,95 @@ private extension AIAnalysisView {
                 Text("只把下面的文字发送给所选搜索服务。请移除私人信息。\n\n" + query)
             }
         }
+    }
+
+    var entryCard: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            TextField("说说你想做的事，或者发张图…", text: typedDraft,
+                      prompt: Text("说说你想做的事，或者发张图…").foregroundColor(AssistantTheme.muted),
+                      axis: .vertical)
+                .font(.body).lineLimit(3...6).lineSpacing(4)
+                .focused($composing)
+                .frame(maxWidth: .infinity, minHeight: 74, alignment: .topLeading)
+                .contentShape(Rectangle())
+                .onTapGesture { composing = true }
+                .accessibilityIdentifier("assistantComposer")
+            inputTools
+            HStack(spacing: 9) {
+                Label("自动处理", systemImage: "wand.and.stars")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(AssistantTheme.accent)
+                    .padding(.horizontal, 11).padding(.vertical, 8)
+                    .background(AssistantTheme.soft, in: Capsule())
+                Spacer(minLength: 0)
+                if !trimmed.isEmpty { searchButton }
+                sendButton
+            }
+        }
+        .padding(15)
+        .background {
+            RoundedRectangle(cornerRadius: 23).fill(AssistantTheme.panel)
+                .shadow(color: AssistantTheme.action.opacity(0.08), radius: 14, y: 6)
+        }
+        .overlay(RoundedRectangle(cornerRadius: 23)
+            .stroke(composing ? AssistantTheme.accent : AssistantTheme.edge, lineWidth: composing ? 1.5 : 1))
+    }
+
+    var replyBar: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if showReplyTools {
+                inputTools
+                searchButton
+            }
+            HStack(alignment: .bottom, spacing: 5) {
+                Button { showReplyTools.toggle() } label: {
+                    Image(systemName: showReplyTools ? "minus.circle" : "plus.circle")
+                        .font(.title2).frame(width: 44, height: 44)
+                }
+                .accessibilityLabel(showReplyTools ? "收起工具" : "输入工具")
+                .accessibilityIdentifier("assistantReplyTools")
+                TextField("补充要求", text: typedDraft, prompt:
+                    Text(activeTurn == nil ? "继续提问…" : "排队发送或补充本轮…")
+                        .foregroundColor(AssistantTheme.muted), axis: .vertical)
+                    .font(.body).lineLimit(1...5).focused($composing)
+                    .padding(.vertical, 11)
+                    .accessibilityIdentifier("assistantComposer")
+                sendButton
+            }
+            .padding(.trailing, 5).padding(.vertical, 5)
+            .background(AssistantTheme.soft, in: RoundedRectangle(cornerRadius: 26))
+        }.padding(.horizontal, 15).padding(.vertical, 9)
+    }
+
+    var inputTools: some View {
+        AssistantCaptureBar(onImport: importDraft, onDictation: importDictation)
+            .id("\(service.revision)-\(model.currentConversation?.id ?? "home")")
+    }
+
+    var searchButton: some View {
+        Button {
+            composing = false
+            webQuery = trimmed
+        } label: {
+            Label("联网搜索", systemImage: "globe")
+                .font(.footnote.weight(.medium)).foregroundStyle(AssistantTheme.muted)
+                .frame(minHeight: 44)
+        }
+        .buttonStyle(.plain).accessibilityIdentifier("assistantWebSearch")
+    }
+
+    var sendButton: some View {
+        let disabled = trimmed.isEmpty || trimmed.unicodeScalars.count > AssistantImport.maxScalars || model.isSubmitting
+        return Button(action: sendAssistant) {
+            Image(systemName: "arrow.up").font(.title3.bold())
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .background(AssistantTheme.action, in: Circle())
+                .opacity(disabled ? 0.68 : 1)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("发送")
+        .accessibilityIdentifier("assistantSend")
+        .disabled(disabled)
     }
 }

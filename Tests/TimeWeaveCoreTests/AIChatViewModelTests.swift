@@ -727,6 +727,10 @@ private extension AgentConversing {
 
 
 extension AgentConversing {
+    func submitDeviceResult(conversationID: String, turnID: String, result: DeviceResult) async throws {
+        XCTFail("Unexpected device result")
+        throw AgentClientError.invalidResponse
+    }
     func submitAssistant(conversationID: String, input: AssistantInput) async throws -> ConversationInputReceipt {
         XCTFail("Unexpected assistant request from time analysis")
         throw AgentClientError.invalidResponse

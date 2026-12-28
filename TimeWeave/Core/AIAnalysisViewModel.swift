@@ -85,6 +85,13 @@ final class AIChatViewModel: ObservableObject {
     @Published private(set) var supportsManagement = false
     let isAssistant: Bool
     @Published private(set) var supportsWebSearch = false
+    @Published private(set) var supportsDeviceTools = false
+
+    var pendingDeviceCall: DeviceCall? {
+        guard supportsDeviceTools, deviceScope == serviceScope(), let conversation = currentConversation,
+              let id = conversation.activeTurnID else { return nil }
+        return conversation.turns.first { $0.id == id && $0.conversationID == conversation.id }?.deviceCall
+    }
     @Published private(set) var cancelling = false
     private var homeDraft = ""
     private let initialPeriod: AnalysisPeriod
@@ -120,9 +127,11 @@ final class AIChatViewModel: ObservableObject {
         let period: AnalysisPeriod
         var webSearch = false
         var timezone = TimeZone.current.identifier
+        var deviceTools: [String]?
     }
 
     private var supportsDetails = false
+    private var deviceScope: String?
 
     private let clientProvider: @MainActor () throws -> any AgentConversing & AgentAnalyzing
     private let serviceScope: @MainActor () -> String
@@ -186,13 +195,17 @@ final class AIChatViewModel: ObservableObject {
         let expectedGeneration = generation
         do {
             let client = try clientProvider()
+            let scope = serviceScope()
             let capabilities = try await client.capabilities()
+            guard scope == serviceScope() else { return }
             guard generation == expectedGeneration, !Task.isCancelled else { return }
             guard capabilities.schemaVersion == 1 else { throw AgentClientError.invalidResponse }
             if isAssistant && (!capabilities.conversations || capabilities.assistantChat != true) {
                 throw AgentClientError.configuration("服务尚未升级到通用助手，本机工具仍可使用。")
             }
             supportsWebSearch = isAssistant && capabilities.webSearch == true
+            supportsDeviceTools = isAssistant && capabilities.deviceTools == true
+            deviceScope = supportsDeviceTools ? scope : nil
             supportsDetails = capabilities.analysisEntries == true
             supportsManagement = capabilities.conversationManagement == true
             if initialConversationID != nil && !capabilities.conversations {
@@ -253,14 +266,20 @@ final class AIChatViewModel: ObservableObject {
         (item.assistantChat == true) == isAssistant
     }
 
-    func submit(webSearch: Bool = false) {
+    func submit(webSearch: Bool = false, direct: Bool = false) {
         guard canSubmit else { return }
         let question = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !webSearch || (supportsWebSearch && question.unicodeScalars.count <= 400) else { return }
         let submission = pendingSubmission.flatMap {
             $0.question == question && $0.period == effectivePeriod && $0.webSearch == webSearch ? $0 : nil
         }
-            ?? PendingSubmission(question: question, messageID: UUID().uuidString.lowercased(), period: effectivePeriod, webSearch: webSearch)
+            ?? PendingSubmission(question: question, messageID: UUID().uuidString.lowercased(), period: effectivePeriod, webSearch: webSearch,
+                                 deviceTools: supportsDeviceTools && !webSearch ? DeviceTools.available(web: supportsWebSearch) : nil)
+        if direct, isAssistant, supportsDeviceTools, !webSearch, deviceScope == serviceScope() {
+            DeviceUserInput.shared.register(id: submission.messageID, question: question, scope: serviceScope())
+        } else if isAssistant {
+            DeviceUserInput.shared.clear()
+        }
         submit(submission, clearingDraftAt: draftRevision)
     }
 
@@ -301,7 +320,8 @@ final class AIChatViewModel: ObservableObject {
                     let receipt: ConversationInputReceipt
                     if self.isAssistant {
                         let input = AssistantInput(messageID: submission.messageID, question: submission.question,
-                                                   timezone: submission.timezone, webSearch: submission.webSearch)
+                                                   timezone: submission.timezone, webSearch: submission.webSearch,
+                                                   deviceTools: submission.deviceTools)
                         receipt = try await client.submitAssistant(conversationID: conversationID, input: input)
                     } else {
                         receipt = try await client.submitMessage(conversationID: conversationID, messageID: submission.messageID,
@@ -365,7 +385,8 @@ final class AIChatViewModel: ObservableObject {
         guard let conversationID = currentConversation?.id else { return }
         if let blockedTurn, blockedTurn.status == .paused, blockedTurn.retryable == true {
             submit(PendingSubmission(question: blockedTurn.question, messageID: blockedTurn.messageID, period: AnalysisPeriod(rawValue: blockedTurn.periodDays) ?? period,
-                                     webSearch: blockedTurn.webSearch == true, timezone: blockedTurn.timezone ?? TimeZone.current.identifier), clearingDraftAt: nil)
+                                     webSearch: blockedTurn.webSearch == true, timezone: blockedTurn.timezone ?? TimeZone.current.identifier,
+                                     deviceTools: blockedTurn.deviceTools), clearingDraftAt: nil)
             return
         }
         let expectedGeneration = generation
@@ -377,6 +398,7 @@ final class AIChatViewModel: ObservableObject {
     }
 
     func cancelPolling() {
+        if isAssistant { DeviceUserInput.shared.clear() }
         generation = UUID()
         submissionTask?.cancel()
         finishSubmitting()
@@ -403,6 +425,8 @@ final class AIChatViewModel: ObservableObject {
         initialConversationID = nil
         drafts.removeAll()
         supportsWebSearch = false
+        supportsDeviceTools = false
+        deviceScope = nil
         homeDraft = ""
         draft = ""
         manualPeriod = nil
@@ -417,7 +441,28 @@ final class AIChatViewModel: ObservableObject {
         error = nil
     }
 
+    // A result belongs to the exact pending operation. Never send it as text
+    // or carry it to another account when the user changes services.
+    func submitDeviceResult(_ result: DeviceResult, for turn: ConversationTurn) async throws {
+        guard !cancelling, deviceScope == serviceScope(), let current = currentConversation,
+              current.activeTurnID == turn.id, current.id == turn.conversationID,
+              let pending = pendingDeviceCall, pending == turn.deviceCall, result.callID == pending.id else {
+            throw AgentClientError.configuration("当前操作已经结束或会话已切换。")
+        }
+        let expectedGeneration = generation
+        let client = try clientProvider()
+        try await client.submitDeviceResult(conversationID: current.id, turnID: turn.id, result: result)
+        guard generation == expectedGeneration, currentConversation?.id == current.id else { return }
+        error = nil
+        // A card may disappear during refresh. Do not let view-task cancellation
+        // break observation of the next tool or the final answer.
+        Task { [weak self] in
+            await self?.refreshAndObserve(client: client, conversationID: current.id, expectedGeneration: expectedGeneration)
+        }
+    }
+
     func cancelActiveTurn() async {
+        if isAssistant { DeviceUserInput.shared.clear() }
         guard !cancelling, let current = currentConversation, let active = current.activeTurnID ?? current.queueBlockedByTurnID else { return }
         let expectedGeneration = generation
         cancelling = true
@@ -660,7 +705,7 @@ final class AIChatViewModel: ObservableObject {
     }
 
     private func startObservingIfNeeded(client: any AgentConversing) {
-        guard observationTask == nil, let conversation = currentConversation,
+        guard observationTask == nil, pendingDeviceCall == nil, let conversation = currentConversation,
               conversation.activeTurnID != nil || (conversation.queueBlockedByTurnID == nil && !queuedTurns.isEmpty) else { return }
         let expectedGeneration = generation
         let conversationID = conversation.id
@@ -676,6 +721,7 @@ final class AIChatViewModel: ObservableObject {
             var handoffDelay: UInt64 = 100
             do {
                 while self.generation == expectedGeneration, !Task.isCancelled, let current = self.currentConversation {
+                    if self.pendingDeviceCall != nil { break }
                     if let activeTurnID = current.activeTurnID {
                         _ = try await client.observeTurn(conversationID: conversationID, turnID: activeTurnID)
                         handoffDelay = 100

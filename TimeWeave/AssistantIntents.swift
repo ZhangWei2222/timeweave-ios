@@ -3,8 +3,8 @@ import Combine
 import Foundation
 import UniformTypeIdentifiers
 
-/// Foreground intents deliver a draft to the app process only. Nothing enters shared defaults,
-/// the clipboard or an assistant conversation automatically.
+/// Foreground intents deliver drafts to the app process. Only explicit, matched
+/// requests can return checked price fields to the initiating assistant task.
 @MainActor
 final class AssistantInbox: ObservableObject {
     enum Content {
@@ -19,6 +19,25 @@ final class AssistantInbox: ObservableObject {
 
     static let shared = AssistantInbox()
     @Published private(set) var pending: Draft?
+    private(set) var shopping: ShoppingHandoff?
+
+    func beginShopping(scope: String, product: String) {
+        shopping = ShoppingHandoff(scope: scope, product: product, startedAt: Date())
+    }
+
+    func endShopping(scope: String) {
+        if shopping?.scope == scope { shopping = nil }
+    }
+
+    func resetForServiceChange() {
+        pending = nil
+        shopping = nil
+        DeviceUserInput.shared.clear()
+    }
+
+    func claimShoppingTicket(product: String) -> String? {
+        shopping?.claim(product: product)
+    }
 
     func take() -> Content? {
         defer { pending = nil }
@@ -29,7 +48,11 @@ final class AssistantInbox: ObservableObject {
         pending = Draft(content: .text(text))
     }
 
-    func offer(_ comparison: ShoppingRequest) {
+    func offer(_ comparison: ShoppingRequest, ticket: String?) {
+        shopping?.receive(comparison, echo: ticket)
+        // Never show a previous account's late, ticketed response as a fresh
+        // local comparison. Legacy and standalone shortcuts have no ticket.
+        if let ticket, !ticket.isEmpty, ticket != "-", shopping?.received != comparison.id { return }
         pending = Draft(content: .comparison(comparison))
     }
 }
@@ -70,6 +93,19 @@ struct AskAssistantScreenIntent: AppIntent {
     }
 }
 
+/// The generated shortcut requests a correlation token before switching apps.
+/// It never includes that token in a shopping URL or returns it to the server.
+struct ShoppingTicketIntent: AppIntent {
+    static let title: LocalizedStringResource = "关联当前比价任务"
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
+    @Parameter(title: "商品和规格") var query: String
+
+    @MainActor
+    func perform() async throws -> some IntentResult & ReturnsValue<String> {
+        .result(value: AssistantInbox.shared.claimShoppingTicket(product: query) ?? "-")
+    }
+}
+
 struct CompareShoppingScreensIntent: AppIntent {
     static let title: LocalizedStringResource = "比较三家商品截图"
     static let description = IntentDescription("本机识别淘宝、京东和拼多多三张搜索结果中的同款报价，打开时序核对。")
@@ -78,6 +114,7 @@ struct CompareShoppingScreensIntent: AppIntent {
     static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
 
     @Parameter(title: "商品和规格") var query: String
+    @Parameter(title: "本机任务标记") var ticket: String?
     @Parameter(title: "淘宝", supportedTypeIdentifiers: ["public.image"]) var taobao: IntentFile
     @Parameter(title: "京东", supportedTypeIdentifiers: ["public.image"]) var jd: IntentFile
     @Parameter(title: "拼多多", supportedTypeIdentifiers: ["public.image"]) var pdd: IntentFile
@@ -97,7 +134,7 @@ struct CompareShoppingScreensIntent: AppIntent {
             }
         }
         try Task.checkCancellation()
-        AssistantInbox.shared.offer(ShoppingRequest(product: product, offers: offers, scanned: true))
+        AssistantInbox.shared.offer(ShoppingRequest(product: product, offers: offers, scanned: true), ticket: ticket)
         return .result()
     }
 

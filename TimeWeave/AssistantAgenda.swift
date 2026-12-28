@@ -160,7 +160,7 @@ private struct AgendaDay: Sendable {
 
 // Keep the EventKit store and the events it owns off the UI actor. Only the small
 // local display model crosses to SwiftUI; draft() restricts the outgoing fields.
-private actor AgendaReader {
+actor AgendaReader {
     enum Failure: LocalizedError {
         case denied, invalidDate
 
@@ -172,7 +172,7 @@ private actor AgendaReader {
         }
     }
 
-    func read(tomorrow: Bool) async throws -> AgendaDay {
+    private func read<T>(_ interval: DateInterval, transform: (EKEvent, Date, Date) -> T?) async throws -> [T] {
         let store = EKEventStore()
         let granted: Bool
         if #available(iOS 17.0, *) {
@@ -182,6 +182,25 @@ private actor AgendaReader {
         }
         try Task.checkCancellation()
         guard granted else { throw Failure.denied }
+        let predicate = store.predicateForEvents(withStart: interval.start, end: interval.end, calendars: nil)
+        let events = store.events(matching: predicate)
+        return events.sorted { $0.compareStartDate(with: $1) == .orderedAscending }.compactMap { item in
+            guard item.status != .canceled, let start = item.startDate, let end = item.endDate,
+                  start < interval.end, end > interval.start,
+                  item.attendees?.contains(where: { $0.isCurrentUser && $0.participantStatus == .declined }) != true
+            else { return nil }
+            return transform(item, start, end)
+        }
+    }
+
+    func busyTimes(in interval: DateInterval) async throws -> String? {
+        let occupied: [DateInterval] = try await read(interval) { event, start, end in
+            event.availability == .free || start >= end ? nil : DateInterval(start: start, end: end)
+        }
+        return DeviceToolPayload.busyTimes(occupied, within: interval)
+    }
+
+    fileprivate func read(tomorrow: Bool) async throws -> AgendaDay {
         let calendar = Calendar.current
         guard let date = calendar.date(byAdding: .day, value: tomorrow ? 1 : 0, to: Date()),
               let day = calendar.dateInterval(of: .day, for: date) else { throw Failure.invalidDate }
@@ -189,13 +208,7 @@ private actor AgendaReader {
         clock.locale = Locale(identifier: "zh_CN")
         clock.timeZone = calendar.timeZone
         clock.dateFormat = "HH:mm"
-        let predicate = store.predicateForEvents(withStart: day.start, end: day.end, calendars: nil)
-        let matches = store.events(matching: predicate)
-        let events: [AgendaDay.Event] = matches.sorted { $0.compareStartDate(with: $1) == .orderedAscending }.compactMap { item in
-            guard item.status != .canceled, let start = item.startDate, let end = item.endDate,
-                  start < day.end, end > day.start,
-                  item.attendees?.contains(where: { $0.isCurrentUser && $0.participantStatus == .declined }) != true
-            else { return nil }
+        let events: [AgendaDay.Event] = try await read(day) { item, start, end in
             let from = clock.string(from: max(start, day.start))
             let to = end >= day.end ? "24:00" : clock.string(from: end)
             let time = item.isAllDay ? "全天" : "\(from)–\(to)"

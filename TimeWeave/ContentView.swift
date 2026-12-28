@@ -11,8 +11,8 @@ struct ContentView: View {
             // Reset navigation, editors and the ledger together when the account changes.
             .id(service.accountID == nil ? nil : service.revision)
             .environmentObject(service)
-            .onChange(of: service.revision) { _ in _ = AssistantInbox.shared.take() }
-            .tint(Palette.accent)
+            .onChange(of: service.revision) { _ in AssistantInbox.shared.resetForServiceChange() }
+            .tint(tab == 4 ? AssistantTheme.accent : Palette.accent)
             .environment(\.locale, Locale(identifier: "zh_CN"))
     }
 }

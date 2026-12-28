@@ -58,13 +58,14 @@ struct AssistantActionCard: View {
     let action: AssistantAction
     var actionID: String? = nil
     let onDismiss: () -> Void
+    var resolution: ((DeviceResult.Status, String) -> Void)? = nil
     @State private var localID = UUID().uuidString
     @EnvironmentObject private var service: AnalysisServiceSettings
 
     var body: some View {
         let hash = SHA256.hash(data: Data((actionID ?? localID).utf8)).map { String(format: "%02x", $0) }.joined()
         let id = service.actionScope + "." + hash
-        ActionPreview(proposal: action, id: id, onDismiss: onDismiss).id(id)
+        ActionPreview(proposal: action, id: id, onDismiss: onDismiss, resolution: resolution).id(id)
     }
 }
 
@@ -77,11 +78,16 @@ private struct ActionPreview: View {
     @State private var repeated = false
     @ObservedObject private var receipts = AssistantReceipts.shared
     private let inlineTitle: Bool
+    private let original: AssistantAction
     private let receiptKey: String
     private let onDismiss: () -> Void
+    private let resolution: ((DeviceResult.Status, String) -> Void)?
 
-    init(proposal: AssistantAction, id: String, onDismiss: @escaping () -> Void) {
+    init(proposal: AssistantAction, id: String, onDismiss: @escaping () -> Void,
+         resolution: ((DeviceResult.Status, String) -> Void)?) {
         self.onDismiss = onDismiss
+        self.resolution = resolution
+        original = proposal
         _draft = State(initialValue: proposal)
         receiptKey = id
         inlineTitle = proposal.title.isEmpty
@@ -91,7 +97,7 @@ private struct ActionPreview: View {
         Card {
             HStack {
                 Label(draft.kind.label, systemImage: draft.kind.icon)
-                    .font(.headline).foregroundStyle(Palette.accent)
+                    .font(.headline).foregroundStyle(AssistantTheme.accent)
                 Spacer()
                 Button(action: onDismiss) { Image(systemName: "xmark.circle.fill").font(.title3) }
                     .foregroundStyle(.secondary).disabled(busy)
@@ -101,10 +107,16 @@ private struct ActionPreview: View {
                 ProgressView("正在处理…")
             } else if receipts[receiptKey] == .pending {
                 Label("上次执行结果未知，请先在系统中核实。为避免重复，本卡片已暂停。", systemImage: "exclamationmark.triangle")
+                if let resolution {
+                    Button("告知助手结果未知") {
+                        resolution(.failed, "上次执行结果未知，请先人工核对，不能自动重试。")
+                    }
+                }
             } else if let receipt = receipts[receiptKey] {
                 switch receipt {
                 case .cancelled: Label("已取消", systemImage: "minus.circle")
-                case .scheduled(let alert): ScheduledAlertRow(key: receiptKey, alert: alert, showExpired: true)
+                case .scheduled(let alert), .performed(_, .some(let alert)):
+                    ScheduledAlertRow(key: receiptKey, alert: alert, showExpired: true)
                 default: Label(draft.kind.completed, systemImage: "checkmark.circle")
                 }
             } else {
@@ -124,14 +136,28 @@ private struct ActionPreview: View {
                         .buttonStyle(.borderedProminent)
                         .disabled(draft.validationError() != nil)
                 }
+                if resolution != nil {
+                    Text("确认后只向当前对话返回执行状态。").font(.footnote).foregroundStyle(.secondary)
+                }
             }
             if let error {
                 Text(error).foregroundStyle(.red).font(.footnote)
             }
         }
-        .tint(Palette.accent)
+        .tint(AssistantTheme.accent)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("assistantActionCard")
+        .onAppear {
+            // The process may have exited between a successful local write and
+            // the server acknowledging its receipt. Replay only the outcome.
+            guard !busy, let resolution, let receipt = receipts[receiptKey] else { return }
+            switch receipt {
+            case .done, .scheduled: resolution(.succeeded, completedMessage(edited: nil))
+            case .performed(let edited, _): resolution(.succeeded, completedMessage(edited: edited))
+            case .cancelled: resolution(.declined, "已取消本机响铃。")
+            case .pending: break
+            }
+        }
         .sheet(isPresented: $editing) {
             ActionEditor(action: draft) { action in
                 draft = action
@@ -193,11 +219,18 @@ private struct ActionPreview: View {
         date.formatted(.dateTime.year().month().day().weekday().hour().minute().locale(Locale(identifier: "zh_CN")))
     }
 
+    private func completedMessage(edited: Bool?) -> String {
+        if edited == false { return "按原参数执行。\(draft.kind.completed)" }
+        let note = edited == true ? "用户已修改参数。" : "无法确认是否修改过参数。"
+        return draft.kind.completed + " \(note)请勿沿用原参数执行依赖步骤，必要时询问用户。"
+    }
+
     private func confirm() {
         guard !busy, draft.validationError() == nil else { return }
         draft.title = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
         // Reserve synchronously before any permission sheet or async call can suspend.
-        if !draft.kind.repeatable, !receipts.reserve(receiptKey) { return }
+        let repeatable = draft.kind.repeatable && resolution == nil
+        if !repeatable, !receipts.reserve(receiptKey) { return }
         error = nil
         repeated = false
         busy = true
@@ -205,11 +238,15 @@ private struct ActionPreview: View {
             defer { busy = false }
             do {
                 let alert = try await DeviceActions.perform(draft, amap: amap)
-                if draft.kind.repeatable { repeated = true }
+                let edited = draft != original
+                if repeatable { repeated = true }
+                else if resolution != nil { receipts[receiptKey] = .performed(edited: edited, alert: alert) }
                 else { receipts[receiptKey] = alert.map(AssistantReceipts.Status.scheduled) ?? .done }
+                resolution?(.succeeded, completedMessage(edited: edited))
             } catch {
-                if !draft.kind.repeatable { receipts[receiptKey] = nil }
+                if !repeatable { receipts[receiptKey] = nil }
                 self.error = error.localizedDescription
+                resolution?(.failed, "手机未能完成操作，请检查设备权限或系统设置。不要自动重复执行。")
             }
         }
     }
@@ -311,7 +348,7 @@ private struct ScheduledAlertRow: View {
                 HStack {
                     VStack(alignment: .leading, spacing: 6) {
                         let kind: AssistantAction.Kind = alert.timer ? .timer : .alarm
-                        Label(kind.completed, systemImage: kind.icon).foregroundStyle(Palette.accent)
+                        Label(kind.completed, systemImage: kind.icon).foregroundStyle(AssistantTheme.accent)
                         Text(ActionPreview.timestamp(alert.date)).font(.subheadline)
                         if alert.timer { Text(alert.date, style: .timer).font(.title2.monospacedDigit()) }
                         if let error { Text(error).foregroundStyle(.red).font(.caption) }

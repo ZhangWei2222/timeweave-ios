@@ -2,6 +2,58 @@ import XCTest
 
 // Opt-in scheme. Use an isolated simulator.
 final class LocalAnalysisUITests: XCTestCase {
+#if TIMEWEAVE_AGENT_INTEGRATION
+    @MainActor
+    func testMobileAgentRoundTrip() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments += ["--reset-ledger-for-ui-testing", "--test-agent-loop", "-AppleLocale", "zh_CN"]
+        app.launch()
+        let editor = app.textFields["assistantComposer"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 12))
+        XCTAssertTrue(app.staticTexts["想让我做什么？"].waitForExistence(timeout: 3))
+        XCTAssertLessThan(editor.frame.midY, app.frame.height / 2)
+        capture(app, "首页")
+        let originalY = editor.frame.minY
+        editor.tap()
+        editor.typeText("看看手机电量，然后帮我倒计时五分钟")
+        XCTAssertLessThan(editor.frame.minY, originalY)
+        capture(app, "输入")
+        app.buttons["assistantSend"].tap()
+        let reject = app.buttons["assistantActionDismiss"]
+        XCTAssertTrue(reject.waitForExistence(timeout: 20), app.debugDescription)
+        capture(app, "执行中")
+        reject.tap()
+        XCTAssertTrue(app.staticTexts["已读取手机状态，未启动倒计时。"].waitForExistence(timeout: 15))
+        capture(app, "回执")
+        app.buttons["assistantBack"].tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        editor.tap()
+        editor.typeText("帮我分析一下，淘宝、拼多多、京东的iPhone duo，哪个更便宜，该如何选择")
+        capture(app, "原话")
+        app.buttons["assistantSend"].tap()
+        XCTAssertTrue(app.buttons["deviceStartShopping"].waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["iPhone duo"].exists)
+        capture(app, "首次启用")
+        app.buttons["跳过本次查价"].tap()
+        XCTAssertTrue(app.staticTexts["没有查询价格。"].waitForExistence(timeout: 15))
+        app.buttons["assistantBack"].tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        editor.tap()
+        editor.typeText("最近七天的时间都去哪了")
+        app.buttons["assistantSend"].tap()
+        let approve = app.buttons["deviceToolApprove"]
+        XCTAssertTrue(approve.waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertTrue(app.staticTexts["deviceTimePreview"].exists)
+        capture(app, "汇总预览")
+        approve.tap()
+        XCTAssertTrue(app.staticTexts["测试账本没有已完成的记录。"].waitForExistence(timeout: 15))
+        app.buttons["assistantBack"].tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        capture(app, "最近会话")
+    }
+#endif
+
     @MainActor
     func testPriceCommandOffersLocalSearchBeforeFirstShortcutRun() {
         continueAfterFailure = false

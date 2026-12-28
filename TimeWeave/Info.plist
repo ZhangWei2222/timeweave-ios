@@ -9,9 +9,9 @@
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>将口述的请求识别为文字，确认后再提交。</string>
     <key>NSCalendarsUsageDescription</key>
-    <string>查看你选择日期的安排，或将你确认的日程保存到日历。</string>
+    <string>查看日程，经你同意分享忙闲时段，或将你确认的日程保存到日历。</string>
     <key>NSCalendarsFullAccessUsageDescription</key>
-    <string>在本机查看两天内的日程，生成可编辑的计划草稿。</string>
+    <string>查看最多 48 小时的日程，经你同意可向助手分享忙闲时段，不分享标题或备注。</string>
     <key>NSCalendarsWriteOnlyAccessUsageDescription</key>
     <string>只向日历添加你确认的日程。</string>
     <key>NSRemindersUsageDescription</key>

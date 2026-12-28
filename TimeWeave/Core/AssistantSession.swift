@@ -48,10 +48,11 @@ struct AssistantInput: Encodable, Sendable {
     let question: String
     let timezone: String
     let webSearch: Bool
+    var deviceTools: [String]?
 
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version", messageID = "message_id", question, timezone
-        case periodDays = "period_days", webSearch = "web_search"
+        case periodDays = "period_days", webSearch = "web_search", deviceTools = "device_tools"
     }
 }
 

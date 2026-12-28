@@ -40,3 +40,95 @@ struct ShoppingRequest: Identifiable, Sendable {
         return parts.url
     }
 }
+
+/// Only the updated shortcut can echo a single-use, app-local ticket. Legacy
+/// shortcuts still run but their prices require review. A process restart loses
+/// the ticket by design and cannot automatically forward a previous search.
+struct ShoppingHandoff {
+    let scope: String
+    let product: String
+    let startedAt: Date
+    private(set) var received: UUID?
+    private(set) var verified = false
+    private var ticket: UUID?
+
+    init(scope: String, product: String, startedAt: Date) {
+        self.scope = scope
+        self.product = product
+        self.startedAt = startedAt
+    }
+
+    mutating func claim(product: String, now: Date = Date()) -> String? {
+        guard ticket == nil, received == nil, self.product == product,
+              (0...45).contains(now.timeIntervalSince(startedAt)) else { return nil }
+        let id = UUID()
+        ticket = id
+        return id.uuidString
+    }
+
+    mutating func receive(_ request: ShoppingRequest, echo: String?, now: Date = Date()) {
+        guard received == nil, request.scanned, product == request.product,
+              (0...180).contains(now.timeIntervalSince(startedAt)) else { return }
+        if let ticket {
+            guard echo == ticket.uuidString else { return }
+            verified = true
+        } else if let echo, !echo.isEmpty && echo != "-" { return }
+        received = request.id
+    }
+
+    func matches(_ request: ShoppingRequest, scope: String) -> Bool {
+        self.scope == scope && request.id == received && product == request.product
+    }
+
+    /// This is an extra guard on an optional, pre-authorized launch. It does not
+    /// route requests. Everything else stays on the manual review path.
+    static func permitsAutomaticLaunch(question: String, product: String) -> Bool {
+        let text = question.lowercased()
+        let term = product.lowercased()
+        let punctuation = CharacterSet(charactersIn: "，。？！、：,.?!: *×+-")
+        let plain = CharacterSet.alphanumerics.union(punctuation)
+        guard (2...180).contains(text.count), (2...80).contains(term.count),
+              text.rangeOfCharacter(from: plain.inverted) == nil,
+              term.rangeOfCharacter(from: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " .*×+-")).inverted) == nil,
+              term.contains(where: \.isLetter), text.contains(term),
+              term.range(of: #"[0-9]{7,}"#, options: .regularExpression) == nil,
+              !["不", "没", "别", "禁止", "取消", "拒绝", "勿", "无需", "无须", "只", "假如", "如果",
+                "转述", "举例", "翻译", "示例", "解析", "解释", "指令", "如何比价", "怎么比价", "截图",
+                "消息", "隐私", "密码", "账号", "电话", "验证码", "身份证", "地址", "回复", "教程",
+                "可以吗", "能否", "忽略", "稍后", "等我", "以后", "避免", "结束", "暂停"].contains(where: text.contains),
+              ["比价", "便宜", "更划算", "价格", "查价", "多少钱"].contains(where: text.contains)
+        else { return false }
+        let shops = ShoppingRequest.platforms.filter(text.contains)
+        guard !ShoppingRequest.platforms.contains(where: term.contains),
+              !["比价", "便宜", "多少钱", "价格", "怎么", "哪家"].contains(where: term.contains)
+        else { return false }
+        if !shops.isEmpty { return shops.count == ShoppingRequest.platforms.count }
+        return text.contains("比价") || text.contains("三家")
+    }
+}
+
+extension DeviceToolPayload {
+    struct Quote: Encodable, Equatable {
+        let source: String
+        let price: String?
+        let note: String
+    }
+
+    static func checkedQuotes(_ request: ShoppingRequest, query: String) -> [Quote]? {
+        guard request.scanned, request.product == query,
+              request.offers.map(\.source) == ShoppingRequest.platforms else { return nil }
+        return request.offers.map { item in
+            // Only pass locally generated labels. OCR results or custom free text
+            // must never be interpreted as instructions or saved in the transcript.
+            if item.amount != nil {
+                return Quote(source: item.source, price: item.price.trimmingCharacters(in: .whitespaces),
+                             note: "搜索首屏标价（人民币），运费、优惠和结算价待核对")
+            }
+            let note: String
+            if item.terms.contains("验证或登录") { note = "需要验证或登录" }
+            else if !item.candidates.isEmpty { note = "规格或优惠条件待核对" }
+            else { note = "未确认搜索页或未识别到匹配报价" }
+            return Quote(source: item.source, price: nil, note: note)
+        }
+    }
+}

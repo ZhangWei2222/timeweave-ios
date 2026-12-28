@@ -74,7 +74,8 @@ struct AgentCapabilities: Codable, Equatable, Sendable {
     var conversationManagement: Bool? = nil
     var assistantChat: Bool? = nil
     var webSearch: Bool? = nil
-    enum CodingKeys: String, CodingKey { case schemaVersion = "schema_version", conversations, memories, analysisEntries = "analysis_entries", dailyReviews = "daily_reviews", conversationManagement = "conversation_management", assistantChat = "assistant_chat", webSearch = "web_search" }
+    var deviceTools: Bool? = nil
+    enum CodingKeys: String, CodingKey { case schemaVersion = "schema_version", conversations, memories, analysisEntries = "analysis_entries", dailyReviews = "daily_reviews", conversationManagement = "conversation_management", assistantChat = "assistant_chat", webSearch = "web_search", deviceTools = "device_tools" }
 }
 
 struct ConversationSummary: Codable, Equatable, Identifiable, Sendable {
@@ -151,6 +152,12 @@ struct ConversationTurn: Codable, Equatable, Identifiable, Sendable {
     let question: String
     let periodDays: Int
     let action: AssistantProposal?
+    let deviceTools: [String]?
+    let deviceCall: DeviceCall?
+    let deviceSteps: [DeviceStep]
+
+    var needsInteraction: Bool { status == .running && deviceCall != nil }
+
     let webSearch: Bool?
     let timezone: String?
     let status: ConversationTurnStatus
@@ -168,6 +175,7 @@ struct ConversationTurn: Codable, Equatable, Identifiable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id = "turn_id", conversationID = "conversation_id", messageID = "message_id", threadID = "thread_id"
         case action, timezone, webSearch = "web_search"
+        case deviceTools = "device_tools", deviceCall = "device_call", deviceSteps = "device_steps"
         case question, periodDays = "period_days", status, runID = "run_id", answer
         case errorCode = "error_code", errorMessage = "error_message", retryable
         case steeredInputs = "steered_inputs", targetTurnID = "target_turn_id"
@@ -183,9 +191,17 @@ struct ConversationTurn: Codable, Equatable, Identifiable, Sendable {
         question = try values.decode(String.self, forKey: .question)
         periodDays = try values.decode(Int.self, forKey: .periodDays)
         action = try? values.decode(AssistantProposal.self, forKey: .action)
+        deviceTools = try values.decodeIfPresent([String].self, forKey: .deviceTools)
+        deviceSteps = try values.decodeIfPresent([DeviceStep].self, forKey: .deviceSteps) ?? []
         webSearch = try values.decodeIfPresent(Bool.self, forKey: .webSearch)
         timezone = try values.decodeIfPresent(String.self, forKey: .timezone)
         status = try values.decode(ConversationTurnStatus.self, forKey: .status)
+        if let call = try values.decodeIfPresent(DeviceCall.self, forKey: .deviceCall) {
+            guard periodDays == 0, webSearch != true, status == .running, action == nil,
+                  deviceTools?.contains(call.name) == true, !call.id.isEmpty,
+                  !deviceSteps.contains(where: { $0.id == call.id }) else { throw AgentClientError.invalidResponse }
+            deviceCall = call
+        } else { deviceCall = nil }
         runID = try values.decodeIfPresent(String.self, forKey: .runID)
         answer = try values.decodeIfPresent(String.self, forKey: .answer)
         errorCode = try values.decodeIfPresent(String.self, forKey: .errorCode)
@@ -276,6 +292,7 @@ protocol AgentConversing: Sendable {
     func submitAssistant(conversationID: String, input: AssistantInput) async throws -> ConversationInputReceipt
     func submitMessage(conversationID: String, messageID: String, question: String, periodDays: Int, snapshot: AnalysisSnapshot?) async throws -> ConversationInputReceipt
     func steerQueuedTurn(conversationID: String, messageID: String, expectedTurnID: String) async throws -> ConversationInputReceipt
+    func submitDeviceResult(conversationID: String, turnID: String, result: DeviceResult) async throws
     func observeTurn(conversationID: String, turnID: String) async throws -> ConversationTurn
     func cancelTurn(conversationID: String, turnID: String) async throws -> ConversationTurn
     func listMemories() async throws -> [UserMemory]
@@ -493,6 +510,14 @@ struct AgentClient: AgentAnalyzing, AgentConversing {
         return receipt
     }
 
+    func submitDeviceResult(conversationID: String, turnID: String, result: DeviceResult) async throws {
+        guard !result.callID.isEmpty, result.output.unicodeScalars.count <= 12_000 else {
+            throw AgentClientError.configuration("这次手机结果无法回传，请核对内容。")
+        }
+        let url = endpoint(["v1", "conversations", conversationID, "turns", turnID, "device-results"])
+        try await requestEmpty(url: url, method: "POST", body: JSONEncoder().encode(result), expectedStatus: [204])
+    }
+
     func observeTurn(conversationID: String, turnID: String) async throws -> ConversationTurn {
         do {
             return try await streamTurn(conversationID: conversationID, turnID: turnID)
@@ -535,7 +560,7 @@ struct AgentClient: AgentAnalyzing, AgentConversing {
                 lineBytes.removeAll(keepingCapacity: true)
                 if let turn = try decoder.consume(line: line) {
                     try validate(turn: turn)
-                    if turn.status.isTerminal { return turn }
+                    if turn.status.isTerminal || turn.needsInteraction { return turn }
                 }
             } else {
                 lineBytes.append(byte)
@@ -548,12 +573,12 @@ struct AgentClient: AgentAnalyzing, AgentConversing {
             if lineBytes.last == 0x0D { lineBytes.removeLast() }
             if let turn = try decoder.consume(line: String(decoding: lineBytes, as: UTF8.self)) {
                 try validate(turn: turn)
-                if turn.status.isTerminal { return turn }
+                if turn.status.isTerminal || turn.needsInteraction { return turn }
             }
         }
         if let turn = try decoder.finish() {
             try validate(turn: turn)
-            if turn.status.isTerminal {
+            if turn.status.isTerminal || turn.needsInteraction {
                 return turn
             }
         }
@@ -570,7 +595,7 @@ struct AgentClient: AgentAnalyzing, AgentConversing {
             try Task.checkCancellation()
             let turn = try await getJSON(path: ["v1", "conversations", conversationID, "turns", turnID], as: ConversationTurn.self)
             try validate(turn: turn)
-            if turn.status.isTerminal { return turn }
+            if turn.status.isTerminal || turn.needsInteraction { return turn }
             attempt += 1
         }
     }

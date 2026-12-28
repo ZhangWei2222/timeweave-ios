@@ -660,6 +660,101 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(history,[report])
     }
 
+    @MainActor
+    func testMobileDeviceWaitResumeAndRejectLateReceipt() async throws {
+        let pending = #"{"turn_id":"t","conversation_id":"c","message_id":"m","thread_id":"th","question":"手机还剩多少电","period_days":0,"status":"running","device_tools":["device_status"],"device_call":{"id":"op","name":"device_status","arguments":{}},"created_at":"x","updated_at":"x"}"#
+        let delivered = LockedCounter()
+        let scope = LockedCounter()
+        let client = client { request in
+            switch (request.httpMethod, request.url?.path) {
+            case ("GET", "/v1/capabilities"):
+                return (200, Data(#"{"schema_version":1,"conversations":true,"memories":false,"assistant_chat":true,"device_tools":true}"#.utf8))
+            case ("GET", "/v1/conversations"):
+                return (200, Data(#"{"schema_version":1,"conversations":[]}"#.utf8))
+            case ("POST", "/v1/conversations"):
+                return (201, Data(#"{"conversation_id":"c","title":"新对话","created_at":"x","updated_at":"x","revision":1,"principal_id":"remote"}"#.utf8))
+            case ("POST", "/v1/conversations/c/inputs"):
+                let body = try XCTUnwrap(JSONSerialization.jsonObject(with: requestBodyData(request)) as? [String: Any])
+                XCTAssertEqual(body["device_tools"] as? [String], DeviceTools.available(web: false))
+                XCTAssertNil(body["snapshot"])
+                let id = try XCTUnwrap(body["message_id"] as? String)
+                return (202, Data(#"{"schema_version":1,"message_id":"\#(id)","disposition":"started","turn_id":"t","conversation_revision":2}"#.utf8))
+            case ("POST", "/v1/conversations/c/turns/t/device-results"):
+                let body = try XCTUnwrap(JSONSerialization.jsonObject(with: requestBodyData(request)) as? [String: Any])
+                XCTAssertEqual(Set(body.keys), ["schema_version","call_id","output","status"])
+                XCTAssertEqual(body["call_id"] as? String, "op")
+                XCTAssertEqual(body["status"] as? String, "succeeded")
+                XCTAssertEqual(body["output"] as? String, "75%")
+                delivered.increment()
+                return (204, Data())
+            case ("GET", "/v1/conversations/c"):
+                let base = #""conversation_id":"c","title":"状态","created_at":"x","updated_at":"x","principal_id":"remote""#
+                if delivered.value == 0 {
+                    return (200, Data(#"{\#(base),"revision":3,"active_turn_id":"t","turns":[\#(pending)]}"#.utf8))
+                }
+                return (200, Data(#"{\#(base),"revision":4,"turns":[{"turn_id":"t","conversation_id":"c","message_id":"m","thread_id":"th","question":"手机还剩多少电","period_days":0,"status":"completed","device_steps":[{"id":"op","name":"device_status","status":"succeeded"}],"run_id":"r","answer":"75%","created_at":"x","updated_at":"x"}],"messages":[{"id":"m","turn_id":"t","role":"assistant","text":"75%","created_at":"x"}]}"#.utf8))
+            case ("GET", "/v1/conversations/c/turns/t/events"):
+                return (200, Data("event: turn\ndata: \(pending)\n\n".utf8))
+            default:
+                XCTFail("Unexpected request \(request)")
+                return (404, Data())
+            }
+        }
+        let streamed = try await client.observeTurn(conversationID: "c", turnID: "t")
+        XCTAssertTrue(streamed.needsInteraction)
+        let model = AIChatViewModel(clientProvider: { client }, serviceScope: { String(scope.value) }, isAssistant: true) { _ in
+            XCTFail("Unexpected access to time data")
+            throw AgentClientError.invalidResponse
+        }
+        await model.load()
+        model.draft = "手机还剩多少电"
+        model.submit()
+        for _ in 0..<200 where model.pendingDeviceCall == nil { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertFalse(model.isObserving)
+        XCTAssertEqual(model.pendingDeviceCall?.name, "device_status")
+        let result = DeviceResult(callID: "op", status: .succeeded, output: "75%")
+        try await model.submitDeviceResult(result, for: streamed)
+        for _ in 0..<200 where model.messages.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(model.messages.last?.text, "75%")
+        XCTAssertEqual(model.currentConversation?.turns.first?.deviceSteps.first?.label, "查看手机状态")
+        XCTAssertNil(model.pendingDeviceCall)
+        XCTAssertEqual(delivered.value, 1)
+        let stale = AIChatViewModel(clientProvider: { client }, serviceScope: { String(scope.value) }, isAssistant: true) { _ in
+            throw AgentClientError.invalidResponse
+        }
+        await stale.load()
+        StubURLProtocol.set { request in
+            XCTAssertEqual(request.url?.path, "/v1/conversations/c")
+            return (200, Data(#"{"conversation_id":"c","title":"旧账号","created_at":"x","updated_at":"x","principal_id":"old","revision":3,"active_turn_id":"t","turns":[\#(pending)]}"#.utf8))
+        }
+        await stale.selectConversation(id: "c")
+        XCTAssertNotNil(stale.pendingDeviceCall)
+        scope.increment()
+        do {
+            try await stale.submitDeviceResult(result, for: streamed)
+            XCTFail("Delivered an old result after changing accounts")
+        } catch let error as AgentClientError {
+            guard case .configuration = error else { throw error }
+        }
+    }
+
+    func testOnlyApprovedAggregatesCanBeShared() throws {
+        let calendar = Calendar(identifier: .iso8601)
+        let now = calendar.startOfDay(for: Date()).addingTimeInterval(7200)
+        var ledger = TimeLedger()
+        let category = ledger.categories[0]
+        ledger.entries = [TimeEntry(start: now.addingTimeInterval(-10800), end: now.addingTimeInterval(-3600),
+                                    note: "私密备注", categoryID: category.id)]
+        ledger.activeTimerStart = now.addingTimeInterval(-1800)
+        let original = ledger
+        let text = try XCTUnwrap(DeviceTimeSummary.preview(ledger: ledger, days: 1, now: now, calendar: calendar))
+        XCTAssertTrue(text.contains("工作  1 小时 0 分 0 秒"))
+        XCTAssertFalse(text.contains("私密备注"))
+        XCTAssertFalse(text.contains(category.id.uuidString))
+        XCTAssertNil(DeviceTimeSummary.preview(ledger: ledger, days: 32))
+        XCTAssertEqual(ledger, original)
+    }
+
     private func stubSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StubURLProtocol.self]

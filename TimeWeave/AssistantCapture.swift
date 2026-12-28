@@ -59,9 +59,11 @@ enum AssistantReader {
 
 struct AssistantCaptureBar: View {
     let onImport: (String) -> Void
+    let onDictation: (String) -> Void
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var dictation = AssistantDictation()
     @State private var photos: [PhotosPickerItem] = []
+    @State private var photoPicker = false
     @State private var filePicker = false
     @State private var askingForCamera = false
     @State private var camera = false
@@ -101,6 +103,8 @@ struct AssistantCaptureBar: View {
         }
         .frame(minHeight: 36)
         .disabled(askingForCamera)
+        .photosPicker(isPresented: $photoPicker, selection: $photos, maxSelectionCount: AssistantImport.maxPhotos,
+                      selectionBehavior: .ordered, matching: .images)
         .fileImporter(isPresented: $filePicker, allowedContentTypes: [.plainText, .pdf, .init(filenameExtension: "md") ?? .plainText]) { result in
             read { try await AssistantReader.document(result.get()) }
         }
@@ -146,7 +150,7 @@ struct AssistantCaptureBar: View {
         .alert("用快捷指令问屏幕", isPresented: $instructions) {
             Button("知道了", role: .cancel) {}
         } message: {
-            Text("在「快捷指令」新建指令，依次添加「截屏」和「问屏幕」，把截图传入。可将指令绑定到操作按钮。\n\n也可直接点「图片」选择截图。助手在本机识别文字，核对后再发送。")
+            Text("在「快捷指令」新建指令，依次添加「截屏」和「问屏幕」，把截图传入。可将指令绑定到操作按钮。\n\n也可从「附件」选择已有截图。助手在本机识别文字，核对后再发送。")
         }
         .onChange(of: scenePhase) { phase in
             if phase == .background { dictation.interrupt() }
@@ -164,31 +168,34 @@ struct AssistantCaptureBar: View {
                 Button {
                     dictation.start { result in
                         switch result {
-                        case .success(let text): onImport(text)
+                        case .success(let text): onDictation(text)
                         case .failure(let error): issue = error.localizedDescription
                         }
                     }
                 } label: { chip("语音", "mic") }.accessibilityIdentifier("assistantVoice")
-                PhotosPicker(selection: $photos, maxSelectionCount: AssistantImport.maxPhotos, selectionBehavior: .ordered, matching: .images) {
-                    chip("图片", "photo.on.rectangle")
-                }.accessibilityIdentifier("assistantPhotos")
                 Button {
                     if UIImagePickerController.isSourceTypeAvailable(.camera) { askingForCamera = true }
                     else { issue = "当前设备没有可用相机，请选择已有图片。" }
                 } label: { chip("拍照", "camera") }.accessibilityIdentifier("assistantCamera")
-                Button { filePicker = true } label: { chip("文件", "paperclip") }.accessibilityIdentifier("assistantDocument")
+                Menu {
+                    Button { photoPicker = true } label: { Label("图片", systemImage: "photo.on.rectangle") }
+                        .accessibilityIdentifier("assistantPhotos")
+                    Button { filePicker = true } label: { Label("文件", systemImage: "doc") }
+                        .accessibilityIdentifier("assistantDocument")
+                } label: { chip("附件", "paperclip") }.accessibilityIdentifier("assistantAttachments")
                 Button { instructions = true } label: { chip("问屏幕", "iphone") }.accessibilityIdentifier("assistantScreen")
             }.buttonStyle(.plain)
         }
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    nonisolated private func chip(_ title: String, _ image: String) -> some View {
-        HStack(spacing: 4) { Image(systemName: image).foregroundStyle(.tint); Text(title) }
+    private func chip(_ title: String, _ image: String) -> some View {
+        HStack(spacing: 4) { Image(systemName: image); Text(title) }
             .font(.footnote.weight(.medium))
-            .padding(.horizontal, 7).padding(.vertical, 7)
-            .background(Color.secondary.opacity(0.09), in: Capsule())
-            .padding(.vertical, 3).contentShape(Rectangle())
+            .foregroundStyle(AssistantTheme.ink)
+            .padding(.horizontal, 9).padding(.vertical, 8)
+            .background(AssistantTheme.soft, in: Capsule())
+            .frame(minHeight: 44).contentShape(Rectangle())
     }
 
     private func stopImport() {
