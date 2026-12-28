@@ -73,15 +73,24 @@ def workflow(team):
             WFAlertActionCancelButtonShown=False)
         add("exit")
 
-    def encode(ref):
+    def encode(ref, label):
         encoded = add("urlencode", "URL Encoded Text", WFEncodeMode="Encode",
                       WFInput=text(variable=ref))
-        # Reject delimiters or malformed percent escapes before opening any URL.
-        valid = add("text.match", "Matches", text=text(variable=encoded),
-                    WFMatchTextPattern=r"\A(?:[A-Za-z0-9._~!'()*-]|%[0-9A-Fa-f]{2})+\z")
-        invalid = branch(valid, 101)  # has no value
-        stop("无法安全编码商品名。请填写单个商品的名称和规格后重试。")
-        add("conditional", GroupingIdentifier=invalid, WFControlFlowMode=2)
+        # URL encoders may preserve punctuation valid in a URL but ambiguous
+        # in a parameter. Do not re-encode existing percent escapes.
+        for char in ":,/@;+$":
+            encoded = add("text.replace", "Updated Text", WFInput=text(variable=encoded),
+                          WFReplaceTextFind=char, WFReplaceTextReplace=f"%{ord(char):02X}",
+                          WFReplaceTextRegularExpression=False)
+        # Compare plain text, not a Match Text collection coerced by If.
+        # Use a positive condition so a missing value never passes the guard.
+        marker = add("text.replace", "Updated Text", WFInput=text(variable=encoded),
+                     WFReplaceTextFind=r"\A(?:[A-Za-z0-9._~!'()*-]|%[0-9A-Fa-f]{2})+\z",
+                     WFReplaceTextReplace="VALID", WFReplaceTextRegularExpression=True)
+        group = branch(marker, 4, WFConditionalActionString="VALID")
+        add("conditional", GroupingIdentifier=group, WFControlFlowMode=1)
+        stop(text(f"{label}编码检查未通过，已停止。请核对本机编码结果：\n", encoded))
+        add("conditional", GroupingIdentifier=group, WFControlFlowMode=2)
         return encoded
 
     supplied = {"Type": "ExtensionInput"}
@@ -104,9 +113,9 @@ def workflow(team):
             "query": text(variable=query),
         },
     })
-    keyword = encode(query)
+    keyword = encode(query, "商品名")
     jd = add("dictionary", "Dictionary", WFItems=jd_parameters(query))
-    params = encode(add("detect.text", "Text", WFInput=attachment(jd)))
+    params = encode(add("detect.text", "Text", WFInput=attachment(jd)), "京东搜索参数")
 
     photos = {}
     for key, name, bundle, prefix in STORES:

@@ -44,13 +44,30 @@ class PriceShortcutTests(unittest.TestCase):
         self.assertEqual(render(trim[1]["WFInput"], {end[1]["UUID"]: "商品"}), "商品")
         self.assertEqual(otherwise[1]["GroupingIdentifier"], condition[1]["GroupingIdentifier"])
 
-    def test_encoded_urls_keep_one_query_and_json_string(self):
-        query = '纸巾 3+1包 &优惠=1#赠品%20 "💡"\\n"}&url=other://test?x=2'
+    def assert_roundtrip(self, query, safe):
         outputs, opened = {}, []
+        checked = 0
         for action, params in self.items:
             key = params.get("UUID")
-            if action == "text.replace":
-                outputs[key] = query
+            if key == self.items[4][1]["UUID"]:
+                outputs[key] = query  # Result of the input / prompt branch
+            elif action == "text.replace":
+                source = render(params["WFInput"], outputs)
+                pattern, replacement = params["WFReplaceTextFind"], params["WFReplaceTextReplace"]
+                if params["WFReplaceTextRegularExpression"]:
+                    pattern = pattern.replace(r"\z", r"\Z")
+                    outputs[key] = re.sub(pattern, replacement, source)
+                    if replacement == "VALID":
+                        self.assertEqual(outputs[key], "VALID", source)
+                        for unsafe in ["", "a&url=x", "ab%XY", "more://link", "x#abc", "a+b"]:
+                            self.assertNotEqual(re.sub(pattern, replacement, unsafe), "VALID")
+                else:
+                    outputs[key] = source.replace(pattern, replacement)
+            elif action == "conditional" and params.get("WFConditionalActionString") == "VALID":
+                ref = params["WFInput"]["Variable"]["Value"]["OutputUUID"]
+                self.assertEqual(params["WFCondition"], 4)
+                self.assertEqual(outputs[ref], "VALID")
+                checked += 1
             elif action == "dictionary":
                 entries = params["WFItems"]["Value"]["WFDictionaryFieldValueItems"]
                 outputs[key] = {render(e["WFKey"], outputs): render(e["WFValue"], outputs)
@@ -60,13 +77,9 @@ class PriceShortcutTests(unittest.TestCase):
                                           ensure_ascii=False)
             elif action == "urlencode":
                 self.assertEqual(params["WFEncodeMode"], "Encode")
-                outputs[key] = quote(render(params["WFInput"], outputs), safe="")
-            elif action == "text.match":
-                pattern = params["WFMatchTextPattern"].replace(r"\z", r"\Z")  # ICU to Python 3.9
-                self.assertRegex(render(params["text"], outputs), pattern)
-                for unsafe in ["", "a&url=x", "ab%XY", "more://link", "x#abc", "a+b"]:
-                    self.assertNotRegex(unsafe, pattern)
+                outputs[key] = quote(render(params["WFInput"], outputs), safe=safe)
             elif action == "openurl":
+                self.assertEqual(checked, 2)
                 opened.append(urlsplit(render(params["WFInput"], outputs)))
         self.assertEqual([(u.scheme, u.netloc, u.path) for u in opened], [
             ("taobao", "s.taobao.com", ""), ("openapp.jdmobile", "virtual", ""),
@@ -80,6 +93,15 @@ class PriceShortcutTests(unittest.TestCase):
         self.assertEqual(json.loads(jd["params"][0]), {
             "des": "productList", "keyWord": query, "from": "search", "category": "jump"})
 
+    def test_encoded_urls_keep_one_query_and_json_string(self):
+        # Shortcuts URL Encode can keep URL-query punctuation, particularly
+        # colons and commas in JD's Dictionary. Also cover strict encoders.
+        for safe in ("!$'()*+,/:;@-._~", ""):
+            for query in ['农夫山泉 550ml 24瓶', '纸巾 3+1包 &优惠=1#赠品%20 "💡"\\n"}&url=other://test?x=2',
+                          '茶饮 12罐/箱 @店铺 $20; 新款:A,B']:
+                with self.subTest(safe=safe, query=query):
+                    self.assert_roundtrip(query, safe)
+
     def test_capture_only_in_verified_application_and_deliver_locally(self):
         intent, args = self.items[-1]
         self.assertEqual(intent, "com.zhangwei2222.timeweave.CompareShoppingScreensIntent")
@@ -91,7 +113,7 @@ class PriceShortcutTests(unittest.TestCase):
         self.assertEqual(render(args["ticket"], {request["UUID"]: "opaque"}), "opaque")
         self.assertNotIn(request["UUID"], json.dumps(self.items[7:-1]))
         self.assertEqual(sum(a == "takescreenshot" for a, _ in self.items), 3)
-        self.assertTrue(all(a in {"conditional", "gettext", "ask", "text.replace", "text.match",
+        self.assertTrue(all(a in {"conditional", "gettext", "ask", "text.replace",
                                   "urlencode", "alert", "exit", "dictionary", "detect.text",
                                   "openurl", "delay", "getcurrentapp", "takescreenshot", claim}
                             for a, _ in self.items[:-1]))
