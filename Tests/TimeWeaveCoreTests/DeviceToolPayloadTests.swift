@@ -3,6 +3,21 @@ import XCTest
 @testable import TimeWeaveCore
 
 final class DeviceToolPayloadTests: XCTestCase {
+    func testPartialSearchOnlyIncludesValidatedPricesAndLocalReasons() throws {
+        var request = ShoppingRequest(product: "测试商品", scanned: true)
+        request.offers[0].evidence = .pageUnconfirmed
+        request.offers[1].price = "21.90"
+        request.offers[1].evidence = .lowestVisible
+        request.offers[2].evidence = .noMatch
+        request.offers[2].terms = "任意截屏文字"
+        let rows = try XCTUnwrap(DeviceToolPayload.checkedQuotes(request, query: request.product))
+        XCTAssertEqual(rows.map(\.price), [nil, "21.90", nil])
+        XCTAssertEqual(rows[0].note, "未确认目标搜索页")
+        XCTAssertTrue(rows[1].note.hasPrefix("同规格最低可见标价"))
+        XCTAssertEqual(rows[2].note, "首屏未匹配到同规格标价")
+        XCTAssertFalse(try XCTUnwrap(DeviceToolPayload.json(rows)).contains("任意截屏文字"))
+    }
+
     func testBusyTimeWindowRequiresOrderedBoundsAndAtMostTwoDays() throws {
         let start = "2030-05-01T10:00:00+08:00"
         let window = try XCTUnwrap(DeviceToolPayload.calendarWindow(start: start, end: "2030-05-03T02:00:00.000Z"))

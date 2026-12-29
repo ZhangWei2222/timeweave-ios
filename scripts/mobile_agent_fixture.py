@@ -1,4 +1,4 @@
-"""Local integration fixture. Only the model is scripted. No real credentials or ledgers."""
+"""Loopback model and simulator-only shopping receipt. No real credentials or ledgers."""
 import argparse
 import http.server
 import json
@@ -17,6 +17,8 @@ def plan(messages):
             return "device_status", {}
         if "iPhone duo" in question:
             return "load_skill", {"name": "shopping-research"}
+        if question.startswith("帮我比价"):
+            return "search_products", {"query": question.removeprefix("帮我比价").strip()}
         if "最近七天" in question:
             return "time_summary", {"days": 7}
         raise ValueError("unexpected question")
@@ -32,6 +34,11 @@ def plan(messages):
         assert result["status"] == "declined"
         return "已读取手机状态，未启动倒计时。"
     if result["name"] == "search_products":
+        if result["status"] == "succeeded":
+            rows = json.loads(result["output"])
+            assert [row.get("price") for row in rows] == [None, "21.9", None]
+            assert [row["source"] for row in rows] == ["淘宝", "京东", "拼多多"]
+            return "只有一家有效报价，不能判断哪家更便宜。"
         assert result["status"] == "declined"
         return "没有查询价格。"
     if result["name"] == "time_summary":

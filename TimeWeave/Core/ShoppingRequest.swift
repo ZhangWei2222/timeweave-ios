@@ -121,13 +121,22 @@ extension DeviceToolPayload {
             // Only pass locally generated labels. OCR results or custom free text
             // must never be interpreted as instructions or saved in the transcript.
             if item.amount != nil {
+                let kind = item.evidence == .lowestVisible ? "同规格最低可见标价" : "搜索首屏标价"
                 return Quote(source: item.source, price: item.price.trimmingCharacters(in: .whitespaces),
-                             note: "搜索首屏标价（人民币），运费、优惠和结算价待核对")
+                             note: kind + "（人民币），运费、优惠和结算价待核对")
             }
             let note: String
-            if item.terms.contains("验证或登录") { note = "需要验证或登录" }
-            else if !item.candidates.isEmpty { note = "规格或优惠条件待核对" }
-            else { note = "未确认搜索页或未识别到匹配报价" }
+            switch item.evidence {
+            case .verificationRequired: note = "需要验证或登录"
+            case .noResults: note = "平台提示没有搜索结果"
+            case .blocked: note = "已停止，当前页面不适合查价"
+            case .conflictingSpec: note = "可见商品规格与请求不符"
+            case .pageUnconfirmed: note = "未确认目标搜索页"
+            case .ambiguous: note = "规格或优惠条件待核对"
+            case .noMatch: note = "首屏未匹配到同规格标价"
+            case .unreadable: note = "未能读取页面"
+            case .matched, .lowestVisible: note = "未能核实标价"
+            }
             return Quote(source: item.source, price: nil, note: note)
         }
     }

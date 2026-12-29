@@ -26,10 +26,14 @@ def render(token, outputs):
 
 
 class PriceShortcutTests(unittest.TestCase):
+    @staticmethod
+    def graph(**options):
+        return [(item["WFWorkflowActionIdentifier"].removeprefix(s.ACTIONS),
+                 item["WFWorkflowActionParameters"])
+                for item in s.workflow(TEAM, **options)["WFWorkflowActions"]]
+
     def setUp(self):
-        self.items = [(item["WFWorkflowActionIdentifier"].removeprefix(s.ACTIONS),
-                       item["WFWorkflowActionParameters"])
-                      for item in s.workflow(TEAM)["WFWorkflowActions"]]
+        self.items = self.graph()
 
     def test_shortcut_input_or_prompt(self):
         condition, given, otherwise, ask, end, trim = self.items[:6]
@@ -120,21 +124,65 @@ class PriceShortcutTests(unittest.TestCase):
         starts = [i for i, (action, _) in enumerate(self.items) if action == "openurl"]
         self.assertEqual(len(starts), 3)
         for index, (key, _, bundle, _) in zip(starts, s.STORES):
-            block = self.items[index:index + 9]
-            self.assertEqual([a for a, _ in block], ["openurl", "delay", "getcurrentapp", "conditional",
-                                                    "takescreenshot", "conditional", "alert", "exit", "conditional"])
-            _, delay, app, check, _, otherwise, alert, _, end = [p for _, p in block]
-            self.assertEqual(delay["WFDelayTime"], 5)
-            self.assertEqual(app["WFVisibleAppScope"], "Current")
-            source = check["WFInput"]["Variable"]["Value"]
-            self.assertEqual(source["OutputUUID"], app["UUID"])
-            self.assertEqual(source["Aggrandizements"][0]["PropertyName"], "Bundle Identifier")
+            ref = self.assert_capture(self.items, index + 1, bundle, 5)
+            self.assertEqual(args[key]["Value"]["OutputUUID"], ref)
+
+    def assert_capture(self, items, start, bundle, delay):
+        block = items[start:start + 8]
+        self.assertEqual([a for a, _ in block], [
+            "delay", "getcurrentapp", "conditional", "takescreenshot",
+            "conditional", "alert", "exit", "conditional"])
+        wait, app, check, _, otherwise, alert, _, end = [p for _, p in block]
+        self.assertEqual(wait["WFDelayTime"], delay)
+        self.assertEqual(app["WFVisibleAppScope"], "Current")
+        variable = check["WFInput"]["Variable"]["Value"]
+        self.assertEqual(variable["OutputUUID"], app["UUID"])
+        self.assertEqual(variable["Aggrandizements"][0]["PropertyName"], "Bundle Identifier")
+        self.assertEqual(check["WFCondition"], 4)
+        self.assertEqual(check["WFConditionalActionString"], bundle)
+        self.assertEqual([x["WFControlFlowMode"] for x in (check, otherwise, end)], [0, 1, 2])
+        self.assertEqual(len({x["GroupingIdentifier"] for x in (check, otherwise, end)}), 1)
+        self.assertTrue(alert["WFAlertActionMessage"])
+        return end["UUID"]
+
+    def test_retry_only_recaptures_the_requested_platform_once(self):
+        items = self.graph(retry_missing=True)
+        inspect = s.BUNDLE + ".InspectShoppingPageIntent"
+        self.assertNotIn(inspect, [action for action, _ in self.items])
+        allowed = {a for a, _ in self.items} | {inspect, "getvariable"}
+        self.assertEqual({a for a, _ in items}, allowed)
+        self.assertEqual(sum(a == inspect for a, _ in items), 3)
+        self.assertEqual(sum(a == "takescreenshot" for a, _ in items), 6)
+        starts = [i for i, (a, _) in enumerate(items) if a == "openurl"]
+        self.assertEqual(len(starts), 3)
+        final = items[-1][1]
+        self.assertEqual(items[-1][0], s.BUNDLE + "." + s.INTENT)
+        self.assertEqual(render(final["ticket"], {items[6][1]["UUID"]: "token"}), "token")
+        self.assertNotIn(items[6][1]["UUID"], json.dumps(items[7:-1]))
+
+        for i, (key, name, bundle, _) in zip(starts, s.STORES):
+            first = self.assert_capture(items, i + 1, bundle, 5)
+            self.assertEqual(items[i + 9][0], inspect)
+            probe = items[i + 9][1]
+            self.assertEqual(probe["query"], final["query"])
+            self.assertEqual(probe["source"], s.text(name))
+            self.assertEqual(probe["image"]["Value"]["OutputUUID"], first)
+            self.assertEqual(probe["AppIntentDescriptor"], {
+                "BundleIdentifier": s.BUNDLE, "Name": "时序", "TeamIdentifier": TEAM,
+                "AppIntentIdentifier": "InspectShoppingPageIntent"})
+            self.assertEqual(items[i + 10][0], "conditional")
+            check = items[i + 10][1]
+            self.assertEqual(check["WFInput"]["Variable"]["Value"]["OutputUUID"], probe["UUID"])
             self.assertEqual(check["WFCondition"], 4)
-            self.assertEqual(check["WFConditionalActionString"], bundle)
-            self.assertEqual([p["WFControlFlowMode"] for p in (check, otherwise, end)], [0, 1, 2])
-            self.assertEqual(len({p["GroupingIdentifier"] for p in (check, otherwise, end)}), 1)
-            self.assertTrue(alert["WFAlertActionMessage"])
-            self.assertEqual(args[key]["Value"]["OutputUUID"], end["UUID"])
+            self.assertEqual(check["WFConditionalActionString"], "retry")
+            self.assertNotEqual(self.assert_capture(items, i + 11, bundle, 3), first)
+            fallback, original, end = items[i + 19:i + 22]
+            self.assertEqual([fallback[0], original[0], end[0]], ["conditional", "getvariable", "conditional"])
+            group = (check, fallback[1], end[1])
+            self.assertEqual([x["WFControlFlowMode"] for x in group], [0, 1, 2])
+            self.assertEqual(len({x["GroupingIdentifier"] for x in group}), 1)
+            self.assertEqual(original[1]["WFVariable"], probe["image"])
+            self.assertEqual(final[key]["Value"]["OutputUUID"], end[1]["UUID"])
 
     @patch("make_price_shortcut.subprocess.run")
     def test_sign_uses_shortcut_suffix_and_no_embedded_real_team(self, run):

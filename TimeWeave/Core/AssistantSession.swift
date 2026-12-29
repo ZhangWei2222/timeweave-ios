@@ -71,11 +71,25 @@ enum AssistantSearchURL {
 /// Prices are only compared after the owner has selected a quote. An OCR match
 /// might be an instalment, a coupon, or a crossed-out price.
 struct AssistantQuote: Identifiable, Equatable, Sendable {
+    enum Evidence: Equatable, Sendable {
+        case pageUnconfirmed, verificationRequired, noMatch, ambiguous, unreadable
+        case matched, lowestVisible, noResults, blocked, conflictingSpec
+    }
+
     let id = UUID()
     var source: String
     var price = ""
     var terms = ""
     var candidates: [String] = []
+    var evidence: Evidence = .unreadable
+
+    var shouldRetryCapture: Bool {
+        guard amount == nil, candidates.isEmpty else { return false }
+        switch evidence {
+        case .pageUnconfirmed, .unreadable, .noMatch: return true
+        default: return false
+        }
+    }
 
     var amount: Decimal? {
         let token = price.trimmingCharacters(in: .whitespacesAndNewlines)

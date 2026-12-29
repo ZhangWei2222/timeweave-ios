@@ -40,6 +40,17 @@ final class LocalAnalysisUITests: XCTestCase {
         app.buttons["assistantBack"].tap()
         XCTAssertTrue(editor.waitForExistence(timeout: 5))
         editor.tap()
+        editor.typeText("帮我比价农夫山泉 550ml 24瓶")
+        app.buttons["assistantSend"].tap()
+        let partial = app.buttons["testPartialReceipt"]
+        XCTAssertTrue(partial.waitForExistence(timeout: 15), app.debugDescription)
+        partial.tap()
+        XCTAssertTrue(app.staticTexts["只有一家有效报价，不能判断哪家更便宜。"].waitForExistence(timeout: 15), app.debugDescription)
+        XCTAssertEqual(app.staticTexts["shoppingReceiptSummary"].label, "仅1/3 家有报价，暂不能比较")
+        capture(app, "单家报价")
+        app.buttons["assistantBack"].tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        editor.tap()
         editor.typeText("最近七天的时间都去哪了")
         app.buttons["assistantSend"].tap()
         let approve = app.buttons["deviceToolApprove"]

@@ -214,11 +214,60 @@ struct ShoppingAutoRunToggle: View {
     }
 }
 
+struct ShoppingReceipt: View {
+    let quotes: [DeviceToolPayload.Quote]
+
+    private var count: Int { quotes.compactMap(\.price).count }
+    private var heading: String {
+        let fraction = "\(count)/\(quotes.count) 家有报价"
+        if count == 0 { return fraction + "，暂不能比较" }
+        if count == 1 { return "仅" + fraction + "，暂不能比较" }
+        return count == quotes.count ? fraction : fraction + "，仅比较已核实报价"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Image(systemName: count < quotes.count ? "exclamationmark.circle" : "tag.fill")
+                    .foregroundStyle(count < quotes.count ? Color.orange : AssistantTheme.accent)
+                    .accessibilityHidden(true)
+                Text(heading).fontWeight(.semibold).accessibilityIdentifier("shoppingReceiptSummary")
+            }
+            ForEach(quotes, id: \.source) { quote in
+                Divider()
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(quote.source).fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 0)
+                    if let raw = quote.price, let price = AssistantQuote(source: quote.source, price: raw).amount {
+                        if quote.note.hasPrefix("同规格最低可见标价") {
+                            Text("同规格最低标价").font(.caption).foregroundStyle(AssistantTheme.muted)
+                        }
+                        Text("¥" + price.formatted(.number.precision(.fractionLength(2))))
+                            .monospacedDigit().fontWeight(.semibold).foregroundStyle(AssistantTheme.accent)
+                    } else {
+                        Text(quote.note).foregroundStyle(AssistantTheme.muted).font(.footnote)
+                            .multilineTextAlignment(.trailing)
+                    }
+                }.accessibilityElement(children: .combine)
+            }
+            if count > 0 {
+                Text("搜索页标价，运费和优惠以结算页为准。").font(.caption).foregroundStyle(AssistantTheme.muted)
+            }
+        }
+        .font(.subheadline)
+        .foregroundStyle(AssistantTheme.ink)
+        .fixedSize(horizontal: false, vertical: true)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("shoppingReceipt")
+    }
+}
+
 struct ShoppingOperation: View {
     let scope: String
     let product: String
     let turn: ConversationTurn
     @Binding var comparison: ShoppingRequest?
+    let recordQuotes: ([DeviceToolPayload.Quote]) -> Void
     let finish: (DeviceResult.Status, String) -> Void
 
     @EnvironmentObject private var service: AnalysisServiceSettings
@@ -263,6 +312,21 @@ struct ShoppingOperation: View {
             Button(failure == nil ? "查三家并分析" : "重新查询") { launch() }
                 .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("deviceStartShopping")
+#if DEBUG && targetEnvironment(simulator) && TIMEWEAVE_AGENT_INTEGRATION
+            // Explicit loopback fixture only. Exercise the actual receipt delivery
+            // and UI with synthetic evidence, without granting automatic launch.
+            if ProcessInfo.processInfo.arguments.contains("--reset-ledger-for-ui-testing"),
+               ProcessInfo.processInfo.arguments.contains("--test-agent-loop") {
+                Button("模拟部分回执") {
+                    var request = ShoppingRequest(product: product, scanned: true)
+                    request.offers[0].evidence = .pageUnconfirmed
+                    request.offers[1].price = "21.9"
+                    request.offers[1].evidence = .matched
+                    request.offers[2].evidence = .noMatch
+                    if let quotes = DeviceToolPayload.checkedQuotes(request, query: product) { submit(quotes) }
+                }.accessibilityIdentifier("testPartialReceipt")
+            }
+#endif
         }
         Button("跳过本次查价") {
             AssistantInbox.shared.endShopping(scope: scope)
@@ -272,14 +336,7 @@ struct ShoppingOperation: View {
 
     @ViewBuilder
     private func quoteReview(_ quotes: [DeviceToolPayload.Quote], verified: Bool) -> some View {
-        ForEach(quotes, id: \.source) { quote in
-            HStack {
-                Text(quote.source)
-                Spacer()
-                if let amount = quote.price { Text("¥" + amount).monospacedDigit() }
-                else { Text(quote.note).foregroundStyle(.secondary).font(.footnote) }
-            }
-        }
+        ShoppingReceipt(quotes: quotes)
         if verified {
             ProgressView("正在核对报价…")
                 .task {
@@ -317,6 +374,7 @@ struct ShoppingOperation: View {
             finish(.failed, "本机未能读取本次搜索结果。")
             return
         }
+        recordQuotes(quotes)
         finish(quotes.contains(where: { $0.price != nil }) ? .succeeded : .failed, output)
     }
 

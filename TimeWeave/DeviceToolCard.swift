@@ -7,6 +7,7 @@ struct DeviceToolCard: View {
     let scope: String
     @Binding var comparison: ShoppingRequest?
     let turn: ConversationTurn
+    let recordQuotes: ([DeviceToolPayload.Quote]) -> Void
     let complete: (DeviceResult) async throws -> Void
 
     @EnvironmentObject private var store: TimeStore
@@ -81,7 +82,8 @@ struct DeviceToolCard: View {
             } else { invalidRequest }
         case "search_products":
             if let product = ShoppingRequest.normalized(call.arguments.query ?? "") {
-                ShoppingOperation(scope: operationID, product: product, turn: turn, comparison: $comparison, finish: finish)
+                ShoppingOperation(scope: operationID, product: product, turn: turn, comparison: $comparison,
+                                  recordQuotes: recordQuotes, finish: finish)
             } else { invalidRequest }
         default:
             invalidRequest

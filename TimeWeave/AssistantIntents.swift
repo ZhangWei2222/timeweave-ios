@@ -106,6 +106,25 @@ struct ShoppingTicketIntent: AppIntent {
     }
 }
 
+/// Shortcuts stays on the currently selected shop. Only a retry/keep decision
+/// leaves this action, never an image, a price or recognized page content.
+struct InspectShoppingPageIntent: AppIntent {
+    static let title: LocalizedStringResource = "检查是否需要重新识别商品页"
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
+    @Parameter(title: "商品和规格") var query: String
+    @Parameter(title: "平台") var source: String
+    @Parameter(title: "搜索页", supportedTypeIdentifiers: ["public.image"]) var image: IntentFile
+
+    func perform() async throws -> some IntentResult & ReturnsValue<String> {
+        guard let product = ShoppingRequest.normalized(query),
+              ShoppingRequest.platforms.contains(source) else { return .result(value: "keep") }
+        try Task.checkCancellation()
+        let result = try? await CompareShoppingScreensIntent.recognize(product, source, image.data)
+        try Task.checkCancellation()
+        return .result(value: (result?.shouldRetryCapture ?? true) ? "retry" : "keep")
+    }
+}
+
 struct CompareShoppingScreensIntent: AppIntent {
     static let title: LocalizedStringResource = "比较三家商品截图"
     static let description = IntentDescription("本机识别淘宝、京东和拼多多三张搜索结果中的同款报价，打开时序核对。")
@@ -139,7 +158,7 @@ struct CompareShoppingScreensIntent: AppIntent {
     }
 
     @concurrent
-    private static func recognize(_ product: String, _ shop: String, _ data: Data) async throws -> AssistantQuote {
+    fileprivate static func recognize(_ product: String, _ shop: String, _ data: Data) async throws -> AssistantQuote {
         try ShoppingVision.quote(query: product, source: shop, data: data)
     }
 }

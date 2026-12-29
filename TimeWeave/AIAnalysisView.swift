@@ -17,6 +17,9 @@ struct AIAnalysisView: View {
     @State private var localProposal: LocalProposal?
     @State private var comparison: ShoppingRequest?
     @State private var deviceComparison: ShoppingRequest?
+    // Public conversation history only carries a step status. Keep the checked
+    // rows in this open conversation, never in storage or reconstructed from text.
+    @State private var shoppingReceipts: [String: [DeviceToolPayload.Quote]] = [:]
     @State private var showReplyTools = false
     @AppStorage("shopping.shortcut.confirmed") private var shoppingReady = false
     @State private var showAgenda = false
@@ -160,9 +163,11 @@ struct AIAnalysisView: View {
         .task { await model.load() }
         .onChange(of: service.revision) { _ in
             sidebarOpen = false
+            shoppingReceipts.removeAll()
             if !model.isAssistant { model.serviceConfigurationChanged() }
         }
         .onChange(of: model.currentConversation?.id) { _ in
+            shoppingReceipts.removeAll()
             webQuery = nil
             hiddenActions = []
             showReplyTools = false
@@ -835,10 +840,14 @@ private extension AIAnalysisView {
             }
             if let turn = activeTurn { deviceSteps(turn) }
             if let turn = activeTurn, let call = model.pendingDeviceCall {
-                DeviceToolCard(call: call, scope: receiptID(turn), comparison: $deviceComparison, turn: turn) { result in
+                let scope = receiptID(turn)
+                let operationID = scope + "#" + call.id
+                DeviceToolCard(call: call, scope: scope, comparison: $deviceComparison, turn: turn, recordQuotes: { quotes in
+                    shoppingReceipts[operationID] = quotes
+                }) { result in
                     try await model.submitDeviceResult(result, for: turn)
                 }
-                .id(receiptID(turn) + "#" + call.id)
+                .id(operationID)
             } else {
                 HStack(spacing: 10) {
                     ProgressView()
@@ -855,17 +864,30 @@ private extension AIAnalysisView {
         if !turn.deviceSteps.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 ForEach(turn.deviceSteps, id: \.id) { step in
-                    let success = step.status == "succeeded"
-                    HStack(spacing: 8) {
-                        Image(systemName: success ? "checkmark.circle.fill" : "exclamationmark.circle")
-                            .foregroundStyle(success ? Color.green : Color.orange)
-                            .accessibilityHidden(true)
-                        Text(step.label)
-                        Spacer(minLength: 6)
-                        Text(step.outcome)
-                            .foregroundStyle(AssistantTheme.muted)
-                    }.accessibilityElement(children: .combine)
-                    if step.name == "device_status", success { DeviceStorageRow() }
+                    if step.name == "search_products" {
+                        if let quotes = shoppingReceipts[receiptID(turn) + "#" + step.id] {
+                            ShoppingReceipt(quotes: quotes)
+                        } else {
+                            HStack {
+                                Label(step.label, systemImage: "tag")
+                                Spacer(minLength: 6)
+                                Text(step.status == "succeeded" ? "未保留报价明细" : step.outcome)
+                                    .foregroundStyle(AssistantTheme.muted)
+                            }.accessibilityElement(children: .combine)
+                        }
+                    } else {
+                        let success = step.status == "succeeded"
+                        HStack(spacing: 8) {
+                            Image(systemName: success ? "checkmark.circle.fill" : "exclamationmark.circle")
+                                .foregroundStyle(success ? Color.green : Color.orange)
+                                .accessibilityHidden(true)
+                            Text(step.label)
+                            Spacer(minLength: 6)
+                            Text(step.outcome)
+                                .foregroundStyle(AssistantTheme.muted)
+                        }.accessibilityElement(children: .combine)
+                        if step.name == "device_status", success { DeviceStorageRow() }
+                    }
                 }
             }
             .font(.subheadline)

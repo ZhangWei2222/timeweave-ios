@@ -13,6 +13,7 @@ NAME = "时序比价"
 BUNDLE = "com.zhangwei2222.timeweave"
 INTENT = "CompareShoppingScreensIntent"
 TICKET_INTENT = "ShoppingTicketIntent"
+INSPECT_INTENT = "InspectShoppingPageIntent"
 ACTIONS = "is.workflow.actions."
 STORES = (
     ("taobao", "淘宝", "com.taobao.taobao4iphone", "taobao://s.taobao.com?q="),
@@ -49,7 +50,7 @@ def jd_parameters(query):
             "Value": {"WFDictionaryFieldValueItems": items}}
 
 
-def workflow(team):
+def workflow(team, *, retry_missing=False):
     if not re.fullmatch(r"[A-Z0-9]{10}", team):
         raise ValueError("请提供 10 位开发团队标识。")
     actions = []
@@ -117,11 +118,8 @@ def workflow(team):
     jd = add("dictionary", "Dictionary", WFItems=jd_parameters(query))
     params = encode(add("detect.text", "Text", WFInput=attachment(jd)), "京东搜索参数")
 
-    photos = {}
-    for key, name, bundle, prefix in STORES:
-        add("openurl", WFInput=text(prefix, params if key == "jd" else keyword),
-            **{"Show-WFInput": True})
-        add("delay", WFDelayTime=5)
+    def capture(name, bundle, delay):
+        add("delay", WFDelayTime=delay)
         app = add("getcurrentapp", "Current App", WFVisibleAppScope="Current")
         app["Aggrandizements"] = [
             {"Type": "WFPropertyVariableAggrandizement", "PropertyName": "Bundle Identifier"}
@@ -132,7 +130,32 @@ def workflow(team):
         add("takescreenshot", "Screenshot")
         add("conditional", GroupingIdentifier=group, WFControlFlowMode=1)
         stop(f"当前前台应用不是{name}，已停止比价。请确认已安装{name}，运行中请勿切换应用。")
-        image = add("conditional", "If Result", GroupingIdentifier=group, WFControlFlowMode=2)
+        return add("conditional", "If Result", GroupingIdentifier=group, WFControlFlowMode=2)
+
+    photos = {}
+    for key, name, bundle, prefix in STORES:
+        add("openurl", WFInput=text(prefix, params if key == "jd" else keyword),
+            **{"Show-WFInput": True})
+        image = capture(name, bundle, 5)
+        if retry_missing:
+            # A background App Intent decides locally. Only a positive retry
+            # may take a second screenshot, with a fresh foreground check.
+            probe = uid()
+            actions.append({
+                "WFWorkflowActionIdentifier": BUNDLE + "." + INSPECT_INTENT,
+                "WFWorkflowActionParameters": {
+                    "UUID": probe,
+                    "AppIntentDescriptor": {"BundleIdentifier": BUNDLE, "Name": "时序",
+                                            "TeamIdentifier": team, "AppIntentIdentifier": INSPECT_INTENT},
+                    "query": text(variable=query), "source": text(name), "image": attachment(image),
+                },
+            })
+            retry = branch({"Type": "ActionOutput", "OutputName": "Result", "OutputUUID": probe},
+                           4, WFConditionalActionString="retry")
+            capture(name, bundle, 3)
+            add("conditional", GroupingIdentifier=retry, WFControlFlowMode=1)
+            add("getvariable", WFVariable=attachment(image))
+            image = add("conditional", "If Result", GroupingIdentifier=retry, WFControlFlowMode=2)
         photos[key] = attachment(image)
 
     actions.append({
@@ -158,14 +181,14 @@ def workflow(team):
     }
 
 
-def sign(team, output):
+def sign(team, output, *, retry_missing=False):
     output = output.expanduser().absolute()
     if output.suffix != ".shortcut":
         raise ValueError("输出文件需要使用 .shortcut 后缀。")
     root = Path(__file__).resolve().parents[1]
     if output.resolve().is_relative_to(root):
         raise ValueError("请指定仓库以外的输出位置，避免提交个人签名文件。")
-    data = plistlib.dumps(workflow(team), fmt=plistlib.FMT_BINARY, sort_keys=False)
+    data = plistlib.dumps(workflow(team, retry_missing=retry_missing), fmt=plistlib.FMT_BINARY, sort_keys=False)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
         source = Path(directory) / (NAME + ".shortcut")
@@ -180,9 +203,11 @@ def main():
     parser = argparse.ArgumentParser(description="生成并签名 iPhone 快捷指令「时序比价」。")
     parser.add_argument("--team", required=True, help="时序的 Apple 开发团队标识")
     parser.add_argument("--output", required=True, type=Path, help="仓库外的时序比价.shortcut 路径")
+    parser.add_argument("--retry-missing", action="store_true",
+                        help="仅对未识别的平台延迟 3 秒再截屏一次，需时序构建 10 或更高版本")
     args = parser.parse_args()
     try:
-        sign(args.team, args.output)
+        sign(args.team, args.output, retry_missing=args.retry_missing)
     except (ValueError, OSError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
     print(args.output)
