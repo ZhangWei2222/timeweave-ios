@@ -84,6 +84,7 @@ final class AIChatViewModel: ObservableObject {
     @Published private var manualPeriod: AnalysisPeriod?
     @Published private(set) var supportsManagement = false
     let isAssistant: Bool
+    @Published private(set) var supportsShoppingVision = false
     @Published private(set) var assistantModels: [AssistantModel] = []
     @Published private var modelChoice: AssistantModel?
     private var homeModel: AssistantModel?
@@ -228,6 +229,7 @@ final class AIChatViewModel: ObservableObject {
             if isAssistant && (!capabilities.conversations || capabilities.assistantChat != true) {
                 throw AgentClientError.configuration("服务尚未升级到通用助手，本机工具仍可使用。")
             }
+            supportsShoppingVision = isAssistant && capabilities.shoppingVision == true
             let available = capabilities.assistantModels ?? []
             assistantModels = isAssistant ? AssistantModel.allCases.filter { available.contains($0.rawValue) } : []
             supportsWebSearch = isAssistant && capabilities.webSearch == true
@@ -458,6 +460,7 @@ final class AIChatViewModel: ObservableObject {
         initialConversationID = nil
         drafts.removeAll()
         assistantModels = []
+        supportsShoppingVision = false
         modelChoice = nil
         homeModel = nil
         supportsWebSearch = false

@@ -76,24 +76,15 @@ final class AssistantSessionTests: XCTestCase {
         XCTAssertFalse(url.absoluteString.contains("+"))
     }
 
-    func testQuoteCandidatesKeepOrderIgnoreBareNumbersAndRejectPartialMatches() {
-        let text = "📱 256 GB ￥ 5,999.90 到手价：4999 ¥5,999.90 券后价 4550.5 实付:4000 补贴后3999"
-        XCTAssertEqual(AssistantQuote.prices(in: text), ["5999.90", "4999", "4550.5", "4000", "3999"])
-        XCTAssertEqual(AssistantQuote.prices(in: "2026 ¥0 ￥-10 ¥1.234 ¥12,34 ¥123456789 实付 9.99"), ["9.99"])
-        let many = (1...10).map { "¥\($0)" }.joined(separator: "\n")
-        XCTAssertEqual(AssistantQuote.prices(in: many), (1...8).map(String.init))
-    }
-
     func testOnlyConfirmedPositiveQuotesWithSourcesAreRankedByDecimalValue() {
         for invalid in ["", "0.00", "-2", "1e3", "1.999", "1,000", "123456789"] {
             XCTAssertNil(AssistantQuote(source: "A", price: invalid).amount, invalid)
         }
         let cheaper = AssistantQuote(source: "甲", price: " 9.90 ", terms: "需领券")
         let expensive = AssistantQuote(source: "乙", price: "10.01")
-        let unconfirmed = AssistantQuote(source: "丙", candidates: ["1.00"])
         let anonymous = AssistantQuote(source: "  ", price: "2")
         XCTAssertEqual(cheaper.amount, Decimal(990) / 100)
-        XCTAssertEqual(AssistantQuote.ranked([expensive, anonymous, unconfirmed, cheaper]), [cheaper, expensive])
+        XCTAssertEqual(AssistantQuote.ranked([expensive, anonymous, cheaper]), [cheaper, expensive])
     }
 
     @MainActor

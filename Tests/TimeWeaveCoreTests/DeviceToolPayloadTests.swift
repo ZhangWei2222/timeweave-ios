@@ -3,21 +3,6 @@ import XCTest
 @testable import TimeWeaveCore
 
 final class DeviceToolPayloadTests: XCTestCase {
-    func testPartialSearchOnlyIncludesValidatedPricesAndLocalReasons() throws {
-        var request = ShoppingRequest(product: "测试商品", scanned: true)
-        request.offers[0].evidence = .pageUnconfirmed
-        request.offers[1].price = "21.90"
-        request.offers[1].evidence = .lowestVisible
-        request.offers[2].evidence = .noMatch
-        request.offers[2].terms = "任意截屏文字"
-        let rows = try XCTUnwrap(DeviceToolPayload.checkedQuotes(request, query: request.product))
-        XCTAssertEqual(rows.map(\.price), [nil, "21.90", nil])
-        XCTAssertEqual(rows[0].note, "未确认目标搜索页")
-        XCTAssertTrue(rows[1].note.hasPrefix("同规格最低可见标价"))
-        XCTAssertEqual(rows[2].note, "首屏未匹配到同规格标价")
-        XCTAssertFalse(try XCTUnwrap(DeviceToolPayload.json(rows)).contains("任意截屏文字"))
-    }
-
     func testBusyTimeWindowRequiresOrderedBoundsAndAtMostTwoDays() throws {
         let start = "2030-05-01T10:00:00+08:00"
         let window = try XCTUnwrap(DeviceToolPayload.calendarWindow(start: start, end: "2030-05-03T02:00:00.000Z"))
@@ -44,24 +29,6 @@ final class DeviceToolPayloadTests: XCTestCase {
                                          ["2030-05-01T11:30:00Z", "2030-05-01T12:00:00Z"]])
         let slots = (0...200).map { DateInterval(start: window.start.addingTimeInterval(Double($0 * 5)), duration: 2) }
         XCTAssertNil(DeviceToolPayload.busyTimes(slots, within: window))
-    }
-
-    func testMatchedPricesExcludeUntrustedTextAndGuesses() throws {
-        var request = ShoppingRequest(product: "测试商品", scanned: true)
-        request.offers[0].price = "12.34"
-        request.offers[0].terms = "敏感 OCR，与价格无关"
-        request.offers[1].candidates = ["99999"]
-        request.offers[2].price = "8.00 恶意输入"
-        let checked = try XCTUnwrap(DeviceToolPayload.checkedQuotes(request, query: "测试商品"))
-        let json = try XCTUnwrap(DeviceToolPayload.json(checked))
-        XCTAssertEqual(checked.map(\.price), ["12.34", nil, nil])
-        for excluded in ["OCR", "99999", "恶意输入", "8.00"] { XCTAssertFalse(json.contains(excluded)) }
-        XCTAssertNil(DeviceToolPayload.checkedQuotes(request, query: "其他商品"))
-        request.scanned = false
-        XCTAssertNil(DeviceToolPayload.checkedQuotes(request, query: "测试商品"))
-        request.scanned = true
-        request.offers[0].source = "任意平台"
-        XCTAssertNil(DeviceToolPayload.checkedQuotes(request, query: "测试商品"))
     }
 
     func testTicketMatchesOnlyOneSearchAndNeverAnotherScope() throws {

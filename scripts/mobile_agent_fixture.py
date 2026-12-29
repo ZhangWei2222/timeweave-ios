@@ -43,6 +43,7 @@ def plan(messages):
             assert result["outcome"] == "partial"
             rows = json.loads(result["output"])
             assert [row.get("price") for row in rows] == [None, "21.9", None]
+            assert "样本原文" not in result["output"] and "base64" not in result["output"]
             assert [row["source"] for row in rows] == ["淘宝", "京东", "拼多多"]
             return "只有一家有效报价，不能判断哪家更便宜。"
         assert result["status"] == "declined"
@@ -62,6 +63,18 @@ def plan(messages):
 class ScriptedModel(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if request.get("response_format") == {"type": "json_object"}:
+            self.server.shopping_calls += 1
+            assert request["model"] == "qwen3.8-flash"
+            assert self.headers["Authorization"] == "Bearer local-fixture"
+            assert not request.get("tools") and len(request["messages"]) == 2
+            parts = request["messages"][1]["content"]
+            assert [part["text"] for part in parts[1::2]] == ["淘宝", "京东", "拼多多"]
+            assert len(parts) == 7 and all(x["image_url"]["url"].startswith("data:image/jpeg;base64,/9j/") for x in parts[2::2])
+            offers = [dict(source=source, status=state, price=price, title="天然水", spec="550ml × 24瓶",
+                           terms="", evidence="样本原文 ¥" + price)
+                      for source, state, price in [("淘宝", "unknown", ""), ("京东", "match", "21.9"), ("拼多多", "missing", "")]]
+            return self.reply({"role": "assistant", "content": json.dumps({"offers": offers}, ensure_ascii=False)})
         if request["model"] == "visual-fixture":
             self.server.visual_calls += 1
             assert self.headers["Authorization"] == "Bearer local-visual"
@@ -83,6 +96,8 @@ class ScriptedModel(http.server.BaseHTTPRequestHandler):
         first_chat = any(m["role"] == "user" and "电量" in m["content"] for m in messages)
         expected = "qwen4-max" if first_chat else "qwen3.7-plus"
         if messages[-1]["content"] == "接着说":
+            expected = "qwen3.8-flash"
+        if any(m["role"] == "user" and "550ml" in m["content"] for m in messages):
             expected = "qwen3.8-flash"
         assert request["model"] == expected, (request["model"], expected)
         step = plan(messages)
@@ -119,6 +134,7 @@ def main():
         subprocess.run(["go", "build", "-o", binary, "./cmd/selfweave-server"], cwd=args.agent, check=True)
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), ScriptedModel) as model:
             model.visual_calls = 0
+            model.shopping_calls = 0
             threading.Thread(target=model.serve_forever, daemon=True).start()
             env = {k: v for k, v in os.environ.items() if not k.startswith("SELFWEAVE_")}
             env.update(SELFWEAVE_MODEL_BASE_URL=f"http://127.0.0.1:{model.server_port}",
@@ -139,9 +155,12 @@ def main():
                         "-resultBundlePath", str(args.result.resolve()),
                         "-parallel-testing-enabled", "NO",
                         "-only-testing:TimeWeaveLocalAnalysisTests/LocalAnalysisUITests/testMobileAgentRoundTrip",
+                        "-only-testing:TimeWeaveLocalAnalysisTests/LocalAnalysisUITests/testPriceCommandOffersLocalSearchBeforeFirstShortcutRun",
+                        "-only-testing:TimeWeaveLocalAnalysisTests/LocalAnalysisUITests/testAssistantCompareAndPermissions",
                         "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) DEBUG TIMEWEAVE_AGENT_INTEGRATION",
                         "CODE_SIGN_IDENTITY=-", "test"
                     ], cwd=root, check=True)
+                    assert model.shopping_calls == 1, "one reviewed three-screen upload required"
                     assert model.visual_calls == 1, "expected only the explicitly approved upload"
                 finally:
                     server.terminate()

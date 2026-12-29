@@ -73,6 +73,7 @@ struct AgentCapabilities: Codable, Equatable, Sendable {
     var dailyReviews: Bool? = nil
     var conversationManagement: Bool? = nil
     var assistantChat: Bool? = nil
+    var shoppingVision: Bool? = nil
     var assistantModels: [String]? = nil
     var webSearch: Bool? = nil
     var deviceTools: Bool? = nil
@@ -81,6 +82,7 @@ struct AgentCapabilities: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version", conversations, memories, analysisEntries = "analysis_entries"
         case dailyReviews = "daily_reviews", conversationManagement = "conversation_management"
+        case shoppingVision = "shopping_vision"
         case assistantModels = "assistant_models", assistantChat = "assistant_chat", webSearch = "web_search", deviceTools = "device_tools"
         case pageObservation = "page_observation", pageVision = "page_vision"
     }
@@ -397,6 +399,16 @@ struct AgentClient: AgentAnalyzing, AgentConversing {
 
     func capabilities() async throws -> AgentCapabilities {
         try await getJSON(path: ["v1", "capabilities"], as: AgentCapabilities.self)
+    }
+
+    func compareShopping(_ input: ShoppingUpload) async throws -> ShoppingComparison {
+        try Task.checkCancellation()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.withoutEscapingSlashes]
+        let response = try await requestJSON(path: ["v1", "shopping-comparisons"], method: "POST",
+                                             body: encoder.encode(input), expectedStatus: [200], as: ShoppingComparison.self)
+        guard response.quotes != nil else { throw AgentClientError.invalidResponse }
+        return response
     }
 
     /// One explicit review of the exact preview selected by the owner. No

@@ -140,7 +140,7 @@ struct AIAnalysisView: View {
             .presentationDetents([.medium, .large])
         }
         .sheet(item: $comparison) { item in
-            AssistantCompare(request: item, onCompose: importDraft).id(item.id)
+            AssistantCompare(request: item, model: model, onCompose: importDraft).id(item.id)
         }
         .sheet(item: $incomingPage) { page in
             PageReview(goal: "提取页面关键信息，保留数字和单位", client: model.supportsPageVision ? try? service.makeClient() : nil,
@@ -164,6 +164,7 @@ struct AIAnalysisView: View {
             inspectionPage = nil
             deviceComparison = nil
             sidebarOpen = false
+            comparison = nil
             shoppingReceipts.removeAll()
             if !model.isAssistant { model.serviceConfigurationChanged() }
         }
@@ -883,6 +884,7 @@ private extension AIAnalysisView {
                 let scope = receiptID(turn)
                 let operationID = scope + "#" + call.id
                 DeviceToolCard(call: call, scope: scope, comparison: $deviceComparison, incomingPage: $inspectionPage, turn: turn,
+                               shoppingModel: model.supportsShoppingVision ? model.selectedModel : nil,
                                supportsPageVision: model.supportsPageVision, recordQuotes: { quotes in
                     shoppingReceipts[operationID] = quotes
                 }) { result in
@@ -981,7 +983,7 @@ private extension AIAnalysisView {
                call.arguments.query?.trimmingCharacters(in: .whitespacesAndNewlines) == result.product,
                inbox.shopping?.matches(result, scope: receiptID(turn) + "#" + call.id) == true {
                 deviceComparison = result
-            } else {
+            } else if inbox.shopping?.received != result.id {
                 comparison = result
             }
         }

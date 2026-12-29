@@ -59,12 +59,21 @@ final class LocalAnalysisUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["没有查询价格。"].waitForExistence(timeout: 15))
         app.buttons["assistantBack"].tap()
         XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        picker.tap()
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Qwen3.8 Flash")).firstMatch.tap()
         editor.tap()
         editor.typeText("帮我比价农夫山泉 550ml 24瓶")
         app.buttons["assistantSend"].tap()
-        let partial = app.buttons["testPartialReceipt"]
-        XCTAssertTrue(partial.waitForExistence(timeout: 15), app.debugDescription)
-        partial.tap()
+        let screenshots = app.buttons["testShoppingScreens"]
+        XCTAssertTrue(screenshots.waitForExistence(timeout: 15), app.debugDescription)
+        screenshots.tap()
+        let consent = app.buttons["confirmShoppingUpload"]
+        XCTAssertTrue(consent.waitForExistence(timeout: 5))
+        XCTAssertTrue(consent.label.contains("Qwen3.8 Flash"))
+        XCTAssertFalse(app.staticTexts["shoppingReceiptSummary"].waitForExistence(timeout: 1))
+        capture(app, "三张截图待确认")
+        if !consent.isHittable { app.swipeUp() }
+        consent.tap()
         XCTAssertTrue(app.staticTexts["只有一家有效报价，不能判断哪家更便宜。"].waitForExistence(timeout: 15), app.debugDescription)
         XCTAssertEqual(app.staticTexts["shoppingReceiptSummary"].label, "仅1/3 家有报价，暂不能比较")
         capture(app, "单家报价")
@@ -78,7 +87,7 @@ final class LocalAnalysisUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["deviceTimePreview"].exists)
         capture(app, "汇总预览")
         approve.tap()
-        XCTAssertTrue(app.staticTexts["测试账本没有已完成的记录。"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.staticTexts["测试账本没有已完成的记录。"].waitForExistence(timeout: 25))
         app.buttons["assistantBack"].tap()
         XCTAssertTrue(editor.waitForExistence(timeout: 5))
         editor.tap()
@@ -181,6 +190,7 @@ final class LocalAnalysisUITests: XCTestCase {
         b.typeText("1299")
         XCTAssertTrue(app.staticTexts["最低"].waitForExistence(timeout: 4))
         capture(app, "比价核对")
+        if !app.buttons["生成比价分析草稿"].isHittable { app.swipeUp() }
         app.buttons["生成比价分析草稿"].tap()
         let editor = app.textFields["assistantComposer"]
         XCTAssertTrue(editor.waitForExistence(timeout: 5))

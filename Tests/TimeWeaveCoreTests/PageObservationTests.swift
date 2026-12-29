@@ -149,30 +149,4 @@ final class PageObservationTests: XCTestCase, @unchecked Sendable {
         _ = await work.result
         XCTAssertEqual(sent.count, 1)
     }
-
-    func testOptionalReviewBoundToInitiatingTaskAndSameProduct() throws {
-        let now = Date()
-        let name = "咖啡豆 250g 2袋"
-        var handoff = ShoppingHandoff(scope: "active", product: name, startedAt: now, reviewMissing: true)
-        XCTAssertFalse(handoff.permitsReview(product: name, echo: nil))
-        let echo = try XCTUnwrap(handoff.claim(product: name))
-        XCTAssertTrue(handoff.permitsReview(product: name, echo: echo))
-        XCTAssertFalse(handoff.permitsReview(product: "别的商品", echo: echo))
-        XCTAssertFalse(handoff.permitsReview(product: name, echo: "错误标记"))
-        XCTAssertFalse(handoff.permitsReview(product: name, echo: echo, now: now.addingTimeInterval(181)))
-        let scan = PageScan(observation: .local([]), jpeg: nil, attempts: 2)
-        var request = ShoppingRequest(product: name, scanned: true, reviewScans: ["京东": scan])
-        handoff.receive(request, echo: echo)
-        XCTAssertFalse(handoff.permitsReview(product: name, echo: echo))
-        let header = [line(name, y: 0.07), line("综合 筛选", y: 0.15)]
-        var page = PageObservation.local(header + [line("咖啡豆 250克 × 2袋", y: 0.3), line("¥68", y: 0.38)])
-        page.summary = "模型猜测 ¥1，只能从位置和原文中取价"
-        XCTAssertEqual(request.candidate(for: "京东", scanID: scan.id, from: page)?.price, "68")
-        XCTAssertNil(request.candidate(for: "京东", scanID: UUID(), from: page))
-        XCTAssertNil(request.candidate(for: "淘宝", scanID: scan.id, from: page))
-        let mismatched = PageObservation.local(header + [line("咖啡豆 100克 × 2袋", y: 0.3), line("¥20", y: 0.38)])
-        XCTAssertNil(request.candidate(for: "京东", scanID: scan.id, from: mismatched))
-        request.offers[1].price = "80"
-        XCTAssertNil(request.candidate(for: "京东", scanID: scan.id, from: page))
-    }
 }

@@ -3,8 +3,7 @@ import Combine
 import Foundation
 import UniformTypeIdentifiers
 
-/// Foreground intents deliver drafts to the app process. Only explicit, matched
-/// requests can return checked price fields to the initiating assistant task.
+/// Foreground intents only deliver local drafts. The upload requires a separate tap.
 @MainActor
 final class AssistantInbox: ObservableObject {
     enum Content {
@@ -23,8 +22,8 @@ final class AssistantInbox: ObservableObject {
     private(set) var shopping: ShoppingHandoff?
     private(set) var generation = UUID()
 
-    func beginShopping(scope: String, product: String, reviewMissing: Bool = false) {
-        shopping = ShoppingHandoff(scope: scope, product: product, startedAt: Date(), reviewMissing: reviewMissing)
+    func beginShopping(scope: String, product: String) {
+        shopping = ShoppingHandoff(scope: scope, product: product, startedAt: Date())
     }
 
     func endShopping(scope: String) {
@@ -106,7 +105,7 @@ struct AskAssistantScreenIntent: AppIntent {
 /// Do not return page text to other actions or open the host application.
 struct InspectPageIntent: AppIntent {
     static let title: LocalizedStringResource = "检查页面是否需要补截"
-    static let description = IntentDescription("本机检查页面。retry 表示可补截一次，keep 保留当前图，stop 停止处理。")
+    static let description = IntentDescription("兼容旧版比价快捷指令，保留当前截屏。")
     static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
     @Parameter(title: "页面截图", supportedTypeIdentifiers: ["public.image"]) var image: IntentFile
     @Parameter(title: "第几次截屏", default: 1) var attempt: Int
@@ -141,19 +140,15 @@ struct InspectShoppingPageIntent: AppIntent {
     @Parameter(title: "平台") var source: String
     @Parameter(title: "搜索页", supportedTypeIdentifiers: ["public.image"]) var image: IntentFile
 
+    // Older signed shortcuts expect this action. New shortcuts take one screenshot per app.
     func perform() async throws -> some IntentResult & ReturnsValue<String> {
-        guard let product = ShoppingRequest.normalized(query),
-              ShoppingRequest.platforms.contains(source) else { return .result(value: "keep") }
-        try Task.checkCancellation()
-        let result = try? await CompareShoppingScreensIntent.recognize(product, source, image.data)
-        try Task.checkCancellation()
-        return .result(value: (result?.shouldRetryCapture ?? true) ? "retry" : "keep")
+        .result(value: "keep")
     }
 }
 
 struct CompareShoppingScreensIntent: AppIntent {
     static let title: LocalizedStringResource = "比较三家商品截图"
-    static let description = IntentDescription("本机识别淘宝、京东和拼多多三张搜索结果中的同款报价，打开时序核对。")
+    static let description = IntentDescription("在时序中预览淘宝、京东和拼多多截图，确认后交给本次选择的模型核对。")
     static let openAppWhenRun = true
     @available(iOS 26.0, *) static var supportedModes: IntentModes { .foreground(.immediate) }
     static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
@@ -170,20 +165,10 @@ struct CompareShoppingScreensIntent: AppIntent {
             throw LedgerError("请输入 1 到 80 字的商品名和规格。")
         }
         let generation = AssistantInbox.shared.generation
-        var request = ShoppingRequest(product: product, offers: [], scanned: true)
+        var request = ShoppingRequest(product: product, scanned: true)
         for (shop, file) in zip(ShoppingRequest.platforms, [taobao, jd, pdd]) {
             try Task.checkCancellation()
-            do {
-                let quote = try await Self.recognize(product, shop, file.data)
-                request.offers.append(quote)
-                if quote.shouldRetryCapture,
-                   AssistantInbox.shared.shopping?.permitsReview(product: product, echo: ticket) == true,
-                   let scan = try? await PageReader.scan(data: file.data), scan.jpeg != nil {
-                    request.reviewScans[shop] = scan
-                }
-            } catch {
-                request.offers.append(AssistantQuote(source: shop, terms: "图片读取失败，请重新搜索。"))
-            }
+            request.screenshots[shop] = try? await PageReader.scan(data: file.data).jpeg
         }
         try Task.checkCancellation()
         guard generation == AssistantInbox.shared.generation else { throw CancellationError() }
@@ -191,10 +176,6 @@ struct CompareShoppingScreensIntent: AppIntent {
         return .result()
     }
 
-    @concurrent
-    fileprivate static func recognize(_ product: String, _ shop: String, _ data: Data) async throws -> AssistantQuote {
-        try ShoppingVision.quote(query: product, source: shop, data: data)
-    }
 }
 
 struct AssistantShortcuts: AppShortcutsProvider {

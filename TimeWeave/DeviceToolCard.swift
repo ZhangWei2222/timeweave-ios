@@ -8,6 +8,7 @@ struct DeviceToolCard: View {
     @Binding var comparison: ShoppingRequest?
     @Binding var incomingPage: PageScan?
     let turn: ConversationTurn
+    let shoppingModel: AssistantModel?
     let supportsPageVision: Bool
     let recordQuotes: ([DeviceToolPayload.Quote]) -> Void
     let complete: @MainActor (DeviceResult) async throws -> Void
@@ -119,7 +120,7 @@ struct DeviceToolCard: View {
         case "search_products":
             if let product = ShoppingRequest.normalized(call.arguments.query ?? "") {
                 ShoppingOperation(scope: operationID, product: product, turn: turn, comparison: $comparison,
-                                  supportsPageVision: supportsPageVision, recordQuotes: recordQuotes, finish: finish)
+                                  chosenModel: shoppingModel, recordQuotes: recordQuotes, finish: finish)
             } else { invalidRequest }
         default:
             invalidRequest

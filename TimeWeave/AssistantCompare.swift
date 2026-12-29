@@ -2,141 +2,224 @@ import PhotosUI
 import SwiftUI
 
 struct AssistantCompare: View {
+    @ObservedObject var model: AIChatViewModel
     let onCompose: (String) -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var product: String
-    @State private var offers: [AssistantQuote]
-    private let scanned: Bool
     @Environment(\.openURL) private var openURL
+    @State private var product: String
+    @State private var offers = ShoppingRequest.platforms.map { AssistantQuote(source: $0) }
+    @State private var result: [DeviceToolPayload.Quote]?
+    @State private var manual: Bool
+    @State private var failure: String?
+    @AppStorage("shopping.shortcut.confirmed") private var ready = false
+    private let request: ShoppingRequest
 
-    init(request: ShoppingRequest, onCompose: @escaping (String) -> Void) {
+    init(request: ShoppingRequest, model: AIChatViewModel, onCompose: @escaping (String) -> Void) {
+        self.request = request
+        self.model = model
         self.onCompose = onCompose
-        self.scanned = request.scanned
         _product = State(initialValue: request.product)
-        _offers = State(initialValue: request.offers)
+        _manual = State(initialValue: !request.scanned && !model.supportsShoppingVision)
     }
-    @State private var error: String?
-    @State private var reader: Task<Void, Never>?
-    @State private var reading: UUID?
-    private var ranked: [AssistantQuote] { AssistantQuote.ranked(offers) }
-    @AppStorage("shopping.shortcut.confirmed") private var shoppingReady = false
 
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("商品、容量、版本等", text: $product)
+                    TextField("商品、型号和规格", text: $product)
                         .accessibilityIdentifier("comparisonProduct")
-                    if !scanned {
+                        .disabled(request.scanned || result != nil)
+                    if result == nil {
                         Button {
                             guard let url = ShoppingRequest.shortcutURL(product) else { return }
-                            openURL(url) { opened in
-                                if !opened { error = "请先在系统中添加「时序比价」快捷指令。" }
+                            openURL(url) { ok in
+                                if ok { dismiss() } else { failure = "请先添加比价快捷指令。" }
                             }
                         } label: {
-                            Label("自动查三家", systemImage: "bolt.fill")
+                            Label(request.scanned ? "重新截取三家" : "自动查三家", systemImage: "bolt.fill")
                         }
                         .accessibilityIdentifier("compareThreeStores")
-                        .disabled(ShoppingRequest.shortcutURL(product) == nil || reader != nil)
-                        if !shoppingReady { ShoppingInstaller() }
-                    }
-                } footer: {
-                    if scanned {
-                        Text("仅比较本次搜索首屏中匹配的报价。请核对型号、规格、优惠条件和运费。尚未匹配的候选价可点选补充。")
-                    } else if shoppingReady {
-                        Text("运行时临时截取三家购物页面并在本机识别。请保持屏幕解锁，不要切换应用。")
-                    } else {
-                        Text("首次使用先添加「时序比价」快捷指令。运行时会在淘宝、京东和拼多多搜索并临时截屏，请勿切换页面。也可手填报价或选图。")
+                        .disabled(ShoppingRequest.shortcutURL(product) == nil)
+                        if !ready { ShoppingInstaller() }
+                        if let failure { Text(failure).foregroundStyle(.secondary) }
                     }
                 }
-                if ranked.count > 1, let lowest = ranked.first?.amount {
-                    Section("已填报价 · 由低到高") {
-                        ForEach(ranked) { quote in
-                            if let price = quote.amount {
-                                HStack {
-                                    Text(quote.source)
-                                    Spacer()
-                                    Text("¥" + money(price)).monospacedDigit()
-                                    Text(price == lowest ? "最低" : "+" + money(price - lowest))
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(price == lowest ? AssistantTheme.accent : .secondary)
-                                }
-                            }
-                        }
-                        Button("生成比价分析草稿") {
-                            let items = ranked.map { "\($0.source)  ¥\($0.price)  \($0.terms)" }.joined(separator: "\n")
-                            let text = "请根据下列待核对的页面报价比较价差、优惠条件、售后风险和选择建议。没有证据时标注待核实。\n\(product)\n" + items
-                            dismiss()
-                            onCompose(text)
-                        }
-                    }
-                }
-                ForEach($offers) { $quote in
+                if let result {
+                    Section { ShoppingReceipt(quotes: result) }
+                } else {
                     Section {
-                        HStack {
-                            TextField("平台", text: $quote.source).frame(maxWidth: 100)
-                            Text("¥").foregroundStyle(.secondary)
-                            TextField("到手价", text: $quote.price).keyboardType(.decimalPad)
-                                .accessibilityIdentifier("price_" + quote.source)
-                            if reading == quote.id { ProgressView() }
-                            else {
-                                QuotePicker { item in recognize(item, id: quote.id) }
-                                    .disabled(reader != nil)
-                            }
-                        }
-                        if !quote.price.isEmpty && quote.amount == nil {
-                            Text("请填正数，最多两位小数").font(.caption).foregroundStyle(.red)
-                        }
-                        if scanned, !quote.terms.isEmpty {
-                            Text(quote.terms).font(.footnote).foregroundStyle(.secondary)
-                        }
-                        if !quote.candidates.isEmpty {
-                            ScrollView(.horizontal, showsIndicators: false) {
-                                HStack {
-                                    ForEach(quote.candidates, id: \.self) { value in
-                                        Button("¥" + value) { quote.price = value }.buttonStyle(.bordered)
-                                    }
-                                }
-                            }
-                        }
-                        if !scanned {
-                            TextField("优惠条件、保修或版本差异", text: $quote.terms)
-                                .font(.subheadline)
+                        ShoppingReview(product: product, images: request.screenshots,
+                                       model: model.supportsShoppingVision ? model.selectedModel : nil) {
+                            result = $0
                         }
                     }
-                }
-                Section {
-                    Button("添加其他报价") { offers.append(.init(source: "")) }.disabled(offers.count >= 8)
-                } footer: {
-                    Text("比较在本机完成。生成草稿只带入上面填写的商品和报价，发送前仍可修改。")
+                    if !request.scanned {
+                        DisclosureGroup("手动填写报价", isExpanded: $manual) {
+                            manualPrices
+                        }
+                    }
                 }
             }
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("商品比价").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
-            .alert("无法提取报价", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
-                Button("知道了") {}
-            } message: { Text(error ?? "") }
-        }.onDisappear { reader?.cancel() }
+        }
     }
 
-    private func money(_ value: Decimal) -> String {
-        value.formatted(.number.precision(.fractionLength(2)))
+    @ViewBuilder private var manualPrices: some View {
+        ForEach($offers) { $quote in
+            HStack {
+                Text(quote.source)
+                TextField("价格", text: $quote.price).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
+                    .accessibilityIdentifier("price_" + quote.source)
+            }
+        }
+        let ranked = AssistantQuote.ranked(offers)
+        if ranked.count > 1, let lowest = ranked.first?.amount {
+            Text("请核对同款和规格，以下只计算手填价差。").font(.caption)
+            ForEach(ranked) { item in
+                HStack {
+                    Text(item.source)
+                    Spacer()
+                    Text(item.amount == lowest ? "最低" : "+" + money((item.amount ?? lowest) - lowest))
+                }
+            }
+            Button("生成比价分析草稿") {
+                let rows = ranked.map { "\($0.source) ¥\($0.price)" }.joined(separator: "\n")
+                dismiss()
+                onCompose("请比较手填报价，规格及优惠条件待核实。\n\(product)\n" + rows)
+            }
+        }
+    }
+}
+
+private func money(_ value: Decimal) -> String {
+    value.formatted(.number.precision(.fractionLength(2)))
+}
+
+/// Both entry points preview the same three re-encoded JPEGs. Only the
+/// confirmation button creates a network task, even on a trusted shortcut run.
+private struct ShoppingReview: View {
+    let product: String
+    let model: AssistantModel?
+    let complete: ([DeviceToolPayload.Quote]) -> Void
+    @EnvironmentObject private var service: AnalysisServiceSettings
+    @State private var images: [String: Data]
+    @State private var enlarged: String?
+    @State private var problem: String?
+    @State private var loading: String?
+    @State private var job: Task<Void, Never>?
+
+    init(product: String, images: [String: Data], model: AssistantModel?,
+         complete: @escaping ([DeviceToolPayload.Quote]) -> Void) {
+        self.product = product
+        self.model = model
+        self.complete = complete
+        _images = State(initialValue: images)
     }
 
-    private func recognize(_ item: PhotosPickerItem, id: UUID) {
-        guard reader == nil else { return }
-        reading = id
-        reader = Task {
-            defer { reading = nil; reader = nil }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 8) {
+                ForEach(ShoppingRequest.platforms, id: \.self) { shop in
+                    VStack(spacing: 6) {
+                        Text(shop).font(.subheadline.bold())
+                        if let data = images[shop], let image = UIImage(data: data) {
+                            Button { enlarged = shop } label: {
+                                Image(uiImage: image).resizable().scaledToFit()
+                                    .frame(maxWidth: .infinity, maxHeight: 206)
+                                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                            }.buttonStyle(.plain).accessibilityLabel("放大" + shop + "截图")
+                        } else {
+                            Image(systemName: "photo").font(.title2).foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, minHeight: 90)
+                                .background(AssistantTheme.soft, in: RoundedRectangle(cornerRadius: 10))
+                        }
+                        if loading == shop { ProgressView() }
+                        else { QuotePicker(hasImage: images[shop] != nil) { load($0, for: shop) } }
+                    }.frame(maxWidth: .infinity)
+                }
+            }
+            .accessibilityIdentifier("shoppingScreens")
+            .disabled(job != nil)
+            if images.count < 3 {
+                Text("请按平台补齐三张商品截图。隐私、验证、支付或未加载完成的页面请重新选图。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            if let problem { Text(problem).font(.footnote).foregroundStyle(.secondary) }
+            if let model {
+                Text("点图可放大。确认后，商品名和上面三张截图将一起发给当前服务及\(model.title)。请先检查通知和个人信息。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                if job != nil && loading == nil {
+                    ProgressView("正在核对三家规格和标价…")
+                } else {
+                    Button { send(model) } label: {
+                        Label("确认发送给 " + model.title, systemImage: "paperplane.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .accessibilityIdentifier("confirmShoppingUpload")
+                    .disabled(job != nil || images.count != 3 || ShoppingRequest.normalized(product) == nil)
+                }
+            } else {
+                Text("请连接支持截图比价的服务，再选择对话模型。").font(.footnote)
+            }
+        }
+        .sheet(isPresented: Binding(get: { enlarged != nil }, set: { if !$0 { enlarged = nil } })) {
+            if let shop = enlarged, let data = images[shop], let image = UIImage(data: data) {
+                NavigationStack {
+                    ScrollView { Image(uiImage: image).resizable().scaledToFit() }
+                        .navigationTitle(shop).navigationBarTitleDisplayMode(.inline)
+                        .toolbar { Button("完成") { enlarged = nil } }
+                }
+            }
+        }
+        .onDisappear { job?.cancel(); job = nil; loading = nil }
+    }
+
+    private func load(_ item: PhotosPickerItem, for shop: String) {
+        guard job == nil else { return }
+        loading = shop
+        images[shop] = nil
+        problem = nil
+        job = Task {
+            defer { loading = nil; job = nil }
             do {
-                guard let data = try await item.loadTransferable(type: Data.self) else { throw AssistantImport.Issue.unreadableImage }
-                let tokens = AssistantQuote.prices(in: try await AssistantReader.image(data))
+                guard let data = try await item.loadTransferable(type: Data.self),
+                      let jpeg = try await PageReader.scan(data: data).jpeg else {
+                    problem = "\(shop)截图未通过本机检查，请换一张。"
+                    return
+                }
                 try Task.checkCancellation()
-                guard let index = offers.firstIndex(where: { $0.id == id }) else { return }
-                offers[index].candidates = tokens
-                if tokens.isEmpty { error = "没有识别到明确的人民币报价，请手动填写。" }
-            } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
+                images[shop] = jpeg
+            } catch {
+                if !Task.isCancelled { problem = "\(shop)截图未能读取，请重新选择。" }
+            }
+        }
+    }
+
+    private func send(_ choice: AssistantModel) {
+        guard job == nil, choice == model else { return }
+        guard let input = ShoppingUpload(product: product, model: choice, screenshots: images) else {
+            problem = "请检查商品名称和三张截图，移除隐私信息。"
+            return
+        }
+        let revision = service.revision
+        problem = nil
+        job = Task {
+            defer { job = nil }
+            do {
+                guard service.revision == revision else { return }
+                let client = try service.makeClient()
+                let result = try await client.compareShopping(input)
+                guard !Task.isCancelled, revision == service.revision else { return }
+                guard let quotes = result.quotes else { throw AgentClientError.invalidResponse }
+                images.removeAll()
+                complete(quotes)
+            } catch {
+                guard !Task.isCancelled else { return }
+                problem = "没有获得可核对的报价。请检查截图和所选模型，确认后可重新发送。"
+            }
         }
     }
 }
@@ -178,11 +261,12 @@ struct ShoppingInstaller: View {
 }
 
 private struct QuotePicker: View {
+    var hasImage = false
     let ready: (PhotosPickerItem) -> Void
     @State private var item: PhotosPickerItem?
     var body: some View {
         PhotosPicker(selection: $item, matching: .images) {
-            Label("选图", systemImage: "photo").font(.subheadline)
+            Label(hasImage ? "换图" : "选图", systemImage: "photo").font(.footnote)
         }.buttonStyle(.borderless).onChange(of: item) { next in
             guard let next else { return }
             item = nil
@@ -199,22 +283,13 @@ private extension AnalysisServiceSettings {
 
 /// Only a verified run may grant this permission. The home menu can revoke it.
 struct ShoppingAutoRunToggle: View {
-    var supportsPageVision = false
     @EnvironmentObject private var service: AnalysisServiceSettings
     @AppStorage("shopping.authorized.ticket.v1") private var approvedAccount = ""
-    @AppStorage("shopping.preview.missing.v1") private var reviewAccount = ""
 
     var body: some View {
         if approvedAccount == service.shoppingAccount {
-            if supportsPageVision {
-                Toggle("自动查价缺价时预览复核", isOn: Binding(
-                    get: { reviewAccount == service.shoppingAccount },
-                    set: { reviewAccount = $0 ? service.shoppingAccount : "" }
-                ))
-            }
             Button {
                 approvedAccount = ""
-                reviewAccount = ""
                 DeviceUserInput.shared.clear()
             } label: {
                 Label("关闭自动查价", systemImage: "hand.raised")
@@ -226,45 +301,43 @@ struct ShoppingAutoRunToggle: View {
 struct ShoppingReceipt: View {
     let quotes: [DeviceToolPayload.Quote]
 
-    private var count: Int { quotes.compactMap(\.price).count }
     private var heading: String {
-        let fraction = "\(count)/\(quotes.count) 家有报价"
-        if count == 0 { return fraction + "，暂不能比较" }
-        if count == 1 { return "仅" + fraction + "，暂不能比较" }
-        return count == quotes.count ? fraction : fraction + "，仅比较已核实报价"
+        let count = quotes.compactMap(\.amount).count
+        if count < 2 { return "仅\(count)/3 家有报价，暂不能比较" }
+        return "\(count)/3 家同款同规格 · 按标价排序"
     }
 
     var body: some View {
+        let sorted = quotes.sorted { ($0.amount ?? .greatestFiniteMagnitude) < ($1.amount ?? .greatestFiniteMagnitude) }
+        let amounts = sorted.compactMap(\.amount)
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline, spacing: 7) {
-                Image(systemName: count < quotes.count ? "exclamationmark.circle" : "tag.fill")
-                    .foregroundStyle(count < quotes.count ? Color.orange : AssistantTheme.accent)
-                    .accessibilityHidden(true)
-                Text(heading).fontWeight(.semibold).accessibilityIdentifier("shoppingReceiptSummary")
-            }
-            ForEach(quotes, id: \.source) { quote in
+            Text(heading).font(.headline).accessibilityIdentifier("shoppingReceiptSummary")
+            ForEach(sorted, id: \.source) { quote in
                 Divider()
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(quote.source).fixedSize(horizontal: true, vertical: false)
-                    Spacer(minLength: 0)
-                    if let raw = quote.price, let price = AssistantQuote(source: quote.source, price: raw).amount {
-                        if quote.note.hasPrefix("同规格最低可见标价") {
-                            Text("同规格最低标价").font(.caption).foregroundStyle(AssistantTheme.muted)
+                HStack(alignment: .firstTextBaseline) {
+                    Text(quote.source).fontWeight(.semibold)
+                    Spacer()
+                    if let price = quote.amount, let minimum = amounts.first {
+                        if amounts.count >= 2 {
+                            Text(price == minimum ? "最低" : "+¥" + money(price - minimum)).font(.caption)
                         }
-                        Text("¥" + price.formatted(.number.precision(.fractionLength(2))))
-                            .monospacedDigit().fontWeight(.semibold).foregroundStyle(AssistantTheme.accent)
+                        Text("¥" + money(price)).monospacedDigit().bold().foregroundStyle(AssistantTheme.accent)
                     } else {
-                        Text(quote.note).foregroundStyle(AssistantTheme.muted).font(.footnote)
-                            .multilineTextAlignment(.trailing)
+                        Text(quote.note).font(.footnote).foregroundStyle(.secondary)
                     }
-                }.accessibilityElement(children: .combine)
+                }
+                if let offer = quote.offer {
+                    Text(verbatim: [offer.title, offer.spec].filter { !$0.isEmpty }.joined(separator: " · "))
+                        .font(.subheadline)
+                    if !offer.terms.isEmpty { Text(verbatim: offer.terms).font(.footnote) }
+                    if !offer.evidence.isEmpty {
+                        Text(verbatim: "截图原文  " + offer.evidence).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
             }
-            if count > 0 {
-                Text("搜索页标价，运费和优惠以结算页为准。").font(.caption).foregroundStyle(AssistantTheme.muted)
-            }
+            Text("仅核对截图可见标价，运费和优惠以结算页为准。").font(.caption).foregroundStyle(.secondary)
         }
         .font(.subheadline)
-        .foregroundStyle(AssistantTheme.ink)
         .fixedSize(horizontal: false, vertical: true)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("shoppingReceipt")
@@ -276,7 +349,7 @@ struct ShoppingOperation: View {
     let product: String
     let turn: ConversationTurn
     @Binding var comparison: ShoppingRequest?
-    let supportsPageVision: Bool
+    let chosenModel: AssistantModel?
     let recordQuotes: ([DeviceToolPayload.Quote]) -> Void
     let finish: (DeviceResult.Status, String) -> Void
 
@@ -284,10 +357,7 @@ struct ShoppingOperation: View {
     @Environment(\.scenePhase) private var phase
     @AppStorage("shopping.authorized.ticket.v1") private var approvedAccount = ""
     @AppStorage("shopping.shortcut.confirmed") private var ready = false
-    @AppStorage("shopping.preview.missing.v1") private var reviewAccount = ""
     @State private var optIn = false
-    @State private var reviewMissing = false
-    @State private var selectedScan: PageScan?
     @State private var waiting = false
     @State private var failure: String?
     @State private var showSetup = false
@@ -295,14 +365,16 @@ struct ShoppingOperation: View {
     var body: some View {
         Text(product).font(.body).fixedSize(horizontal: false, vertical: true)
             .task { startIfAuthorized() }
-        if let returned = comparison, let handoff = AssistantInbox.shared.shopping,
-           handoff.matches(returned, scope: scope),
-           let quotes = DeviceToolPayload.checkedQuotes(returned, query: product) {
-            if handoff.verified, supportsPageVision, !returned.reviewScans.isEmpty {
-                reviewMissingPages(returned, quotes: quotes)
-            } else {
-                quoteReview(quotes, verified: handoff.verified)
-            }
+        if chosenModel == nil {
+            Text("当前服务暂不支持所选模型截图比价，请先更新服务或切换到可用的模型。").font(.footnote)
+        } else if let returned = comparison, let handoff = AssistantInbox.shared.shopping,
+           returned.product == product, handoff.matches(returned, scope: scope) {
+            ShoppingReview(product: product, images: returned.screenshots, model: chosenModel) { quotes in
+                guard comparison?.id == returned.id,
+                      AssistantInbox.shared.shopping?.matches(returned, scope: scope) == true else { return }
+                submit(quotes, verified: handoff.verified)
+            }.id(returned.id)
+            Button("重新截取三家") { launch() }
         } else if waiting {
             ProgressView("正在等待手机返回搜索结果…")
             Text("请保持屏幕解锁。若系统提示找不到快捷指令或运行中断，可返回安装或重试。")
@@ -313,25 +385,20 @@ struct ShoppingOperation: View {
                     if !Task.isCancelled, waiting { interrupted() }
                 }
         } else {
-            Text("快捷指令将在淘宝、京东、拼多多搜索，并在本机临时截屏。仅回传各平台的匹配标价和核对提示。")
+            Text("将在淘宝、京东、拼多多搜索并截屏。三张图先一起预览，确认后才会上传。")
                 .font(.footnote).foregroundStyle(.secondary)
             if let failure { Text(failure).foregroundStyle(.secondary).font(.footnote) }
             if !ready || showSetup { ShoppingInstaller() }
             else { Button("重新添加快捷指令") { showSetup = true }.font(.footnote) }
-            if supportsPageVision {
-                Toggle("本次缺价时逐张复核", isOn: $reviewMissing)
-                Text("本机重试后仍未读清的页面会临时保留预览。每张图片都要经你确认才会发送给视觉模型。")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
             if approvedAccount == service.shoppingAccount {
                 ShoppingAutoRunToggle()
             } else {
                 Toggle("以后自动查三家", isOn: $optIn)
                     .accessibilityIdentifier("shoppingOptIn")
-                Text("新版快捷指令验证通过后，允许当前账号在你直接提出比价请求时自动搜索、临时截屏并回传匹配报价。可在首页「手机能力」关闭。")
+                Text("只授权自动搜索和截屏。每次发图仍需单独确认，可在助手首页关闭自动查价。")
                     .font(.footnote).foregroundStyle(.secondary)
             }
-            Button(failure == nil ? "查三家并分析" : "重新查询") { launch() }
+            Button(failure == nil ? "查三家并预览" : "重新查询") { launch() }
                 .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("deviceStartShopping")
 #if DEBUG && targetEnvironment(simulator) && TIMEWEAVE_AGENT_INTEGRATION
@@ -339,14 +406,18 @@ struct ShoppingOperation: View {
             // and UI with synthetic evidence, without granting automatic launch.
             if ProcessInfo.processInfo.arguments.contains("--reset-ledger-for-ui-testing"),
                ProcessInfo.processInfo.arguments.contains("--test-agent-loop") {
-                Button("模拟部分回执") {
+                Button("模拟三张截图") {
+                    let renderer = UIGraphicsImageRenderer(size: CGSize(width: 180, height: 250))
                     var request = ShoppingRequest(product: product, scanned: true)
-                    request.offers[0].evidence = .pageUnconfirmed
-                    request.offers[1].price = "21.9"
-                    request.offers[1].evidence = .matched
-                    request.offers[2].evidence = .noMatch
-                    if let quotes = DeviceToolPayload.checkedQuotes(request, query: product) { submit(quotes) }
-                }.accessibilityIdentifier("testPartialReceipt")
+                    for shop in ShoppingRequest.platforms {
+                        request.screenshots[shop] = renderer.jpegData(withCompressionQuality: 0.8) { _ in
+                            (shop + "  " + product + " ¥21.9" as NSString).draw(at: CGPoint(x: 5, y: 60), withAttributes: [.foregroundColor: UIColor.black])
+                        }
+                    }
+                    AssistantInbox.shared.beginShopping(scope: scope, product: product)
+                    let ticket = AssistantInbox.shared.claimShoppingTicket(product: product)
+                    AssistantInbox.shared.offer(request, ticket: ticket)
+                }.accessibilityIdentifier("testShoppingScreens")
             }
 #endif
         }
@@ -357,71 +428,19 @@ struct ShoppingOperation: View {
         }
     }
 
-    @ViewBuilder
-    private func reviewMissingPages(_ request: ShoppingRequest, quotes: [DeviceToolPayload.Quote]) -> some View {
-        ShoppingReceipt(quotes: quotes)
-        Text("本机未读清以下页面。可以逐张检查，也可以只用现有结果。")
-            .font(.footnote).foregroundStyle(.secondary)
-        ForEach(ShoppingRequest.platforms, id: \.self) { shop in
-            if let scan = request.reviewScans[shop] {
-                Button("复核\(shop)页面") { selectedScan = scan }
-            }
-        }
-        Button("按现有结果分析") { submit(quotes, verified: true) }
-            .buttonStyle(.borderedProminent)
-            .sheet(item: $selectedScan) { scan in
-                if let shop = request.reviewScans.first(where: { $0.value.id == scan.id })?.key {
-                    PageReview(goal: "核对\(shop)搜索的「\(product)」。逐行保留搜索框、筛选栏、标题、规格与标价及其位置。",
-                               client: try? service.makeClient(), confirmation: "采用这条标价", fixedScan: scan,
-                               validate: { page in
-                        request.candidate(for: shop, scanID: scan.id, from: page).map {
-                            "匹配到 \(shop) ¥\($0.price)。请核对截图中的商品、规格和价格。"
-                        }
-                    }) { page in
-                        guard var current = comparison, current.id == request.id,
-                              AssistantInbox.shared.shopping?.matches(current, scope: scope) == true,
-                              let index = current.offers.firstIndex(where: { $0.source == shop }),
-                              let quote = current.candidate(for: shop, scanID: scan.id, from: page) else { return }
-                        current.offers[index] = quote
-                        current.reviewScans[shop] = nil
-                        comparison = current
-                    }
-                }
-            }
-    }
-
-    @ViewBuilder
-    private func quoteReview(_ quotes: [DeviceToolPayload.Quote], verified: Bool) -> some View {
-        ShoppingReceipt(quotes: quotes)
-        if verified {
-            ProgressView("正在核对报价…")
-                .task {
-                    guard !Task.isCancelled else { return }
-                    submit(quotes, verified: true)
-                }
-        } else {
-            Text("旧版快捷指令没有任务标记。请核对以上搜索首屏标价，确认属于本次查询后再交给助手。")
-                .font(.footnote).foregroundStyle(.secondary)
-                .onAppear { revoke() }
-            Button("确认并分析") { submit(quotes) }.buttonStyle(.borderedProminent)
-            Button("重新查询") { launch() }
-        }
-    }
-
     private func startIfAuthorized() {
         let scope = service.remoteAddress + "#" + (service.accountID ?? "remote") + "#" + String(service.revision)
-        guard DeviceUserInput.shared.consume(id: turn.messageID, question: turn.question, scope: scope),
+        guard chosenModel != nil, DeviceUserInput.shared.consume(id: turn.messageID, question: turn.question, scope: scope),
               ready, approvedAccount == service.shoppingAccount, phase == .active,
               UIApplication.shared.applicationState == .active, !Task.isCancelled,
               !waiting, comparison == nil, turn.steeredInputs.isEmpty, turn.deviceSteps.isEmpty,
               ShoppingHandoff.permitsAutomaticLaunch(question: turn.question, product: product)
         else { return }
-        launch(automatic: true)
+        launch()
     }
 
     private func revoke() {
         if approvedAccount == service.shoppingAccount { approvedAccount = "" }
-        if reviewAccount == service.shoppingAccount { reviewAccount = "" }
     }
 
     private func submit(_ quotes: [DeviceToolPayload.Quote], verified: Bool = false) {
@@ -436,14 +455,12 @@ struct ShoppingOperation: View {
         finish(quotes.contains(where: { $0.price != nil }) ? .succeeded : .failed, output)
     }
 
-    private func launch(automatic: Bool = false) {
+    private func launch() {
         guard let url = ShoppingRequest.shortcutURL(product) else { return }
         comparison = nil
         waiting = true
         failure = nil
-        let offerPreview = automatic ? reviewAccount == service.shoppingAccount : reviewMissing
-        AssistantInbox.shared.beginShopping(scope: scope, product: product,
-                                            reviewMissing: supportsPageVision && offerPreview)
+        AssistantInbox.shared.beginShopping(scope: scope, product: product)
         UIApplication.shared.open(url) { opened in
             if !opened { interrupted() }
         }

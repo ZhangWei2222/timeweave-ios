@@ -3,18 +3,8 @@ import Foundation
 struct ShoppingRequest: Identifiable, Sendable {
     let id = UUID()
     var product = ""
-    var offers = platforms.map { AssistantQuote(source: $0) }
+    var screenshots: [String: Data] = [:]
     var scanned = false
-    var reviewScans: [String: PageScan] = [:]
-
-    // Keep the manually confirmed image bound to the original task and source.
-    // Model prose and OCR fragments from different reads cannot supply a price.
-    func candidate(for source: String, scanID: UUID, from page: PageObservation) -> AssistantQuote? {
-        guard reviewScans[source]?.id == scanID, page.state == .ready, page.canRequestVision,
-              offers.first(where: { $0.source == source })?.shouldRetryCapture == true else { return nil }
-        let quote = ShoppingVision.searchResult(query: product, source: source, lines: page.lines)
-        return quote.amount != nil ? quote : nil
-    }
 
     static let platforms = ["淘宝", "京东", "拼多多"]
     static let shortcutName = "时序比价"
@@ -51,28 +41,19 @@ struct ShoppingRequest: Identifiable, Sendable {
     }
 }
 
-/// Only the updated shortcut can echo a single-use, app-local ticket. Legacy
-/// shortcuts still run but their prices require review. A process restart loses
-/// the ticket by design and cannot automatically forward a previous search.
+/// A ticket binds the preview to one run. Upload always needs a separate tap.
 struct ShoppingHandoff {
     let scope: String
     let product: String
     let startedAt: Date
-    let reviewMissing: Bool
     private(set) var received: UUID?
     private(set) var verified = false
     private var ticket: UUID?
 
-    init(scope: String, product: String, startedAt: Date, reviewMissing: Bool = false) {
+    init(scope: String, product: String, startedAt: Date) {
         self.scope = scope
         self.product = product
         self.startedAt = startedAt
-        self.reviewMissing = reviewMissing
-    }
-
-    func permitsReview(product: String, echo: String?, now: Date = Date()) -> Bool {
-        reviewMissing && ticket != nil && echo == ticket?.uuidString && self.product == product &&
-        received == nil && (0...180).contains(now.timeIntervalSince(startedAt))
     }
 
     mutating func claim(product: String, now: Date = Date()) -> String? {
@@ -121,40 +102,5 @@ struct ShoppingHandoff {
         else { return false }
         if !shops.isEmpty { return shops.count == ShoppingRequest.platforms.count }
         return text.contains("比价") || text.contains("三家")
-    }
-}
-
-extension DeviceToolPayload {
-    struct Quote: Encodable, Equatable {
-        let source: String
-        let price: String?
-        let note: String
-    }
-
-    static func checkedQuotes(_ request: ShoppingRequest, query: String) -> [Quote]? {
-        guard request.scanned, request.product == query,
-              request.offers.map(\.source) == ShoppingRequest.platforms else { return nil }
-        return request.offers.map { item in
-            // Only pass locally generated labels. OCR results or custom free text
-            // must never be interpreted as instructions or saved in the transcript.
-            if item.amount != nil {
-                let kind = item.evidence == .lowestVisible ? "同规格最低可见标价" : "搜索首屏标价"
-                return Quote(source: item.source, price: item.price.trimmingCharacters(in: .whitespaces),
-                             note: kind + "（人民币），运费、优惠和结算价待核对")
-            }
-            let note: String
-            switch item.evidence {
-            case .verificationRequired: note = "需要验证或登录"
-            case .noResults: note = "平台提示没有搜索结果"
-            case .blocked: note = "已停止，当前页面不适合查价"
-            case .conflictingSpec: note = "可见商品规格与请求不符"
-            case .pageUnconfirmed: note = "未确认目标搜索页"
-            case .ambiguous: note = "规格或优惠条件待核对"
-            case .noMatch: note = "首屏未匹配到同规格标价"
-            case .unreadable: note = "未能读取页面"
-            case .matched, .lowestVisible: note = "未能核实标价"
-            }
-            return Quote(source: item.source, price: nil, note: note)
-        }
     }
 }
