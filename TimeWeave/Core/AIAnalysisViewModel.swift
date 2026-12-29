@@ -84,6 +84,28 @@ final class AIChatViewModel: ObservableObject {
     @Published private var manualPeriod: AnalysisPeriod?
     @Published private(set) var supportsManagement = false
     let isAssistant: Bool
+    @Published private(set) var assistantModels: [AssistantModel] = []
+    @Published private var modelChoice: AssistantModel?
+    private var homeModel: AssistantModel?
+
+    var selectedModel: AssistantModel? {
+        let choice = modelChoice ?? currentConversation?.turns.last?.model.flatMap(AssistantModel.init(rawValue:))
+        if let choice, assistantModels.contains(choice) { return choice }
+        return assistantModels.contains(.plus) ? .plus : assistantModels.first
+    }
+
+    func chooseModel(_ choice: AssistantModel) {
+        guard assistantModels.contains(choice), !isSubmitting, !isSwitchingConversation else { return }
+        modelChoice = choice
+        if let id = currentConversation?.id {
+            defaults.set(choice.rawValue, forKey: modelKey(id))
+        }
+    }
+
+    private func modelKey(_ id: String) -> String {
+        "assistant.model." + Data(serviceScope().utf8).base64EncodedString() + "." + id
+    }
+
     @Published private(set) var supportsWebSearch = false
     @Published private(set) var supportsDeviceTools = false
     @Published private(set) var supportsPageObservation = false
@@ -120,7 +142,7 @@ final class AIChatViewModel: ObservableObject {
     @Published private(set) var isSubmitting = false
     @Published private(set) var steeringTurnIDs: Set<String> = []
     @Published private(set) var supportsMemories = false
-    @Published private var isSwitchingConversation = false
+    @Published private(set) var isSwitchingConversation = false
     @Published private(set) var error: AgentClientError?
 
     private struct PendingSubmission {
@@ -130,6 +152,7 @@ final class AIChatViewModel: ObservableObject {
         var webSearch = false
         var timezone = TimeZone.current.identifier
         var deviceTools: [String]?
+        var model: String?
     }
 
     private var supportsDetails = false
@@ -179,7 +202,7 @@ final class AIChatViewModel: ObservableObject {
         guard !isSwitchingConversation, turn.webSearch != true, let conversation = currentConversation,
               let id = conversation.activeTurnID else { return false }
         guard let active = conversation.turns.first(where: { $0.id == id }) else { return false }
-        return active.periodDays == turn.periodDays && active.webSearch != true
+        return active.periodDays == turn.periodDays && active.webSearch != true && active.model == turn.model
     }
 
     var blockedTurn: ConversationTurn? {
@@ -205,6 +228,8 @@ final class AIChatViewModel: ObservableObject {
             if isAssistant && (!capabilities.conversations || capabilities.assistantChat != true) {
                 throw AgentClientError.configuration("服务尚未升级到通用助手，本机工具仍可使用。")
             }
+            let available = capabilities.assistantModels ?? []
+            assistantModels = isAssistant ? AssistantModel.allCases.filter { available.contains($0.rawValue) } : []
             supportsWebSearch = isAssistant && capabilities.webSearch == true
             supportsDeviceTools = isAssistant && capabilities.deviceTools == true
             supportsPageObservation = supportsDeviceTools && capabilities.pageObservation == true
@@ -275,11 +300,13 @@ final class AIChatViewModel: ObservableObject {
         let question = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !webSearch || (supportsWebSearch && question.unicodeScalars.count <= 400) else { return }
         let submission = pendingSubmission.flatMap {
-            $0.question == question && $0.period == effectivePeriod && $0.webSearch == webSearch ? $0 : nil
+            $0.question == question && $0.period == effectivePeriod &&
+                $0.webSearch == webSearch && $0.model == selectedModel?.rawValue ? $0 : nil
         }
             ?? PendingSubmission(question: question, messageID: UUID().uuidString.lowercased(), period: effectivePeriod, webSearch: webSearch,
                                  deviceTools: supportsDeviceTools && !webSearch ?
-                                     DeviceTools.available(web: supportsWebSearch, pageObservation: supportsPageObservation) : nil)
+                                     DeviceTools.available(web: supportsWebSearch, pageObservation: supportsPageObservation) : nil,
+                                 model: selectedModel?.rawValue)
         if direct, isAssistant, supportsDeviceTools, !webSearch, deviceScope == serviceScope() {
             DeviceUserInput.shared.register(id: submission.messageID, question: question, scope: serviceScope())
         } else if isAssistant {
@@ -319,6 +346,7 @@ final class AIChatViewModel: ObservableObject {
                     guard self.generation == expectedGeneration, !Task.isCancelled else { return }
                     self.currentConversation = created
                     self.homeDraft = ""
+                    self.homeModel = nil
                     conversationID = created.id
                 }
                 if let conversationID {
@@ -326,7 +354,7 @@ final class AIChatViewModel: ObservableObject {
                     if self.isAssistant {
                         let input = AssistantInput(messageID: submission.messageID, question: submission.question,
                                                    timezone: submission.timezone, webSearch: submission.webSearch,
-                                                   deviceTools: submission.deviceTools)
+                                                   deviceTools: submission.deviceTools, model: submission.model)
                         receipt = try await client.submitAssistant(conversationID: conversationID, input: input)
                     } else {
                         receipt = try await client.submitMessage(conversationID: conversationID, messageID: submission.messageID,
@@ -391,7 +419,7 @@ final class AIChatViewModel: ObservableObject {
         if let blockedTurn, blockedTurn.status == .paused, blockedTurn.retryable == true {
             submit(PendingSubmission(question: blockedTurn.question, messageID: blockedTurn.messageID, period: AnalysisPeriod(rawValue: blockedTurn.periodDays) ?? period,
                                      webSearch: blockedTurn.webSearch == true, timezone: blockedTurn.timezone ?? TimeZone.current.identifier,
-                                     deviceTools: blockedTurn.deviceTools), clearingDraftAt: nil)
+                                     deviceTools: blockedTurn.deviceTools, model: blockedTurn.model), clearingDraftAt: nil)
             return
         }
         let expectedGeneration = generation
@@ -429,6 +457,9 @@ final class AIChatViewModel: ObservableObject {
         mode = .loading
         initialConversationID = nil
         drafts.removeAll()
+        assistantModels = []
+        modelChoice = nil
+        homeModel = nil
         supportsWebSearch = false
         supportsDeviceTools = false
         supportsPageObservation = false
@@ -493,12 +524,14 @@ final class AIChatViewModel: ObservableObject {
             // An interrupted first submit has no visible history item to return
             // to. Its draft still belongs to the assistant home.
             if previous.turns.isEmpty {
+                homeModel = modelChoice
                 homeDraft = draft
             } else {
                 drafts[previous.id] = (draft, period)
                 draft = homeDraft
             }
         }
+        modelChoice = homeModel
         currentConversation = nil
         messages = []
         error = nil
@@ -573,12 +606,14 @@ final class AIChatViewModel: ObservableObject {
     func conversationDeleted(id: String) async {
         conversations.removeAll { $0.id == id }
         drafts[id] = nil
+        if isAssistant { defaults.removeObject(forKey: modelKey(id)) }
         guard currentConversation?.id == id else { return }
         cancelPolling()
         currentConversation = nil
         minimumRevision = 0
         messages = []
         pendingSubmission = nil
+        modelChoice = homeModel
         draft = isAssistant ? homeDraft : ""
         manualPeriod = nil
         period = initialPeriod
@@ -651,6 +686,12 @@ final class AIChatViewModel: ObservableObject {
             return
         }
         if currentConversation?.id != conversation.id {
+            if isAssistant {
+                if currentConversation == nil || currentConversation?.turns.isEmpty == true {
+                    homeModel = modelChoice
+                }
+                modelChoice = defaults.string(forKey: modelKey(conversation.id)).flatMap(AssistantModel.init(rawValue:))
+            }
             if isAssistant && currentConversation == nil {
                 homeDraft = draft
                 draft = drafts[conversation.id]?.text ?? ""
@@ -676,6 +717,12 @@ final class AIChatViewModel: ObservableObject {
     private func applyConversation(_ conversation: Conversation) {
         minimumRevision = conversation.revision
         currentConversation = conversation
+        // Until the chosen model appears in history, keep the unsent choice
+        // locally. Once confirmed, other devices can update it via the last turn.
+        if let modelChoice, conversation.turns.last?.model == modelChoice.rawValue {
+            defaults.removeObject(forKey: modelKey(conversation.id))
+            self.modelChoice = nil
+        }
         messages = conversation.messages
         conversations.removeAll { $0.id == conversation.id }
         if conversation.belongsInChatHistory && matchesMode(conversation.summary) {

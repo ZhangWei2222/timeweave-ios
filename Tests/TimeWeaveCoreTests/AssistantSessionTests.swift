@@ -97,6 +97,36 @@ final class AssistantSessionTests: XCTestCase {
     }
 
     @MainActor
+    func testModelChoiceFollowsConversationAndDefaultsToPlus() async throws {
+        let client = try AssistantHistoryClient()
+        let model = try makeModel(client: client)
+        await model.load()
+        XCTAssertEqual(model.assistantModels, [.flash, .plus, .max])
+        XCTAssertEqual(model.selectedModel, .plus)
+        model.chooseModel(.max)
+        await model.selectConversation(id: "a")
+        XCTAssertEqual(model.selectedModel, .plus)
+        model.chooseModel(.flash)
+        await model.selectConversation(id: "b")
+        XCTAssertEqual(model.selectedModel, .plus)
+        await model.selectConversation(id: "a")
+        XCTAssertEqual(model.selectedModel, .flash)
+        model.returnHome()
+        XCTAssertEqual(model.selectedModel, .max)
+        model.draft = "保留本轮型号"
+        model.submit()
+        for _ in 0..<200 where model.isSubmitting { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(model.selectedModel, .max)
+        model.chooseModel(.flash)
+        model.retry()
+        for _ in 0..<200 where model.isSubmitting { try await Task.sleep(for: .milliseconds(5)) }
+        let sent = await client.submissions
+        XCTAssertEqual(sent.map(\.model), ["qwen4-max", "qwen4-max"])
+        XCTAssertEqual(sent.first?.messageID, sent.last?.messageID)
+        XCTAssertEqual(model.selectedModel, .flash)
+    }
+
+    @MainActor
     func testHomeAndHistoryDraftsStaySeparateWhenSwitchingAndDeleting() async throws {
         let model = try makeModel()
         await model.load()
@@ -137,8 +167,8 @@ final class AssistantSessionTests: XCTestCase {
     }
 
     @MainActor
-    private func makeModel() throws -> AIChatViewModel {
-        let client = try AssistantHistoryClient()
+    private func makeModel(client supplied: AssistantHistoryClient? = nil) throws -> AIChatViewModel {
+        let client = try supplied ?? AssistantHistoryClient()
         let defaults = try XCTUnwrap(UserDefaults(suiteName: "AssistantSessionTests." + UUID().uuidString))
         return AIChatViewModel(clientProvider: { client }, serviceScope: { "test" }, defaults: defaults, isAssistant: true) { _ in
             XCTFail("通用助手不应读取账本")
@@ -149,6 +179,7 @@ final class AssistantSessionTests: XCTestCase {
 
 private actor AssistantHistoryClient: AgentConversing, AgentAnalyzing {
     private var conversations: [Conversation]
+    private(set) var submissions: [AssistantInput] = []
 
     init() throws {
         conversations = try [Self.conversation("a", days: 0), Self.conversation("b", days: 0), Self.conversation("time", days: 7)]
@@ -163,7 +194,8 @@ private actor AssistantHistoryClient: AgentConversing, AgentAnalyzing {
     }
 
     func capabilities() async throws -> AgentCapabilities {
-        AgentCapabilities(schemaVersion: 1, conversations: true, memories: true, analysisEntries: true, assistantChat: true)
+        AgentCapabilities(schemaVersion: 1, conversations: true, memories: true, analysisEntries: true, assistantChat: true,
+                          assistantModels: ["qwen4-max", "qwen3.7-plus", "other", "qwen3.8-flash"])
     }
 
     func listConversations() async throws -> [ConversationSummary] { conversations.map(\.summary) }
@@ -179,6 +211,7 @@ private actor AssistantHistoryClient: AgentConversing, AgentAnalyzing {
         return created
     }
     func submitAssistant(conversationID: String, input: AssistantInput) async throws -> ConversationInputReceipt {
+        submissions.append(input)
         throw AgentClientError.transport(.timedOut)
     }
 

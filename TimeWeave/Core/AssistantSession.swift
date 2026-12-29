@@ -41,6 +41,28 @@ struct AssistantProposal: Codable, Equatable, Sendable {
     }
 }
 
+enum AssistantModel: String, CaseIterable, Sendable {
+    case flash = "qwen3.8-flash"
+    case plus = "qwen3.7-plus"
+    case max = "qwen4-max"
+
+    var title: String {
+        switch self {
+        case .flash: "Qwen3.8 Flash"
+        case .plus: "Qwen3.7 Plus"
+        case .max: "Qwen4 Max"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .flash: "快速"
+        case .plus: "均衡"
+        case .max: "深度分析"
+        }
+    }
+}
+
 struct AssistantInput: Encodable, Sendable {
     let schemaVersion = 1
     let periodDays = 0
@@ -49,9 +71,10 @@ struct AssistantInput: Encodable, Sendable {
     let timezone: String
     let webSearch: Bool
     var deviceTools: [String]?
+    var model: String?
 
     enum CodingKeys: String, CodingKey {
-        case schemaVersion = "schema_version", messageID = "message_id", question, timezone
+        case schemaVersion = "schema_version", messageID = "message_id", question, timezone, model
         case periodDays = "period_days", webSearch = "web_search", deviceTools = "device_tools"
     }
 }

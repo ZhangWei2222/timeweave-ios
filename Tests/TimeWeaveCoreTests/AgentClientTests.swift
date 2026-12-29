@@ -40,6 +40,7 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
         await model.load()
         XCTAssertNil(model.currentConversation)
         XCTAssertEqual(model.conversations.map(\.id), ["other"])
+        XCTAssertNil(model.selectedModel, "旧服务没有声明可选型号，应沿用原协议")
         XCTAssertTrue(model.supportsWebSearch)
         XCTAssertFalse(model.supportsMemories)
         model.draft = "查看路线"

@@ -742,10 +742,40 @@ private struct PairingCodeScanner: UIViewControllerRepresentable {
 }
 
 private extension AIAnalysisView {
+    private func assistantModelMenu(_ selection: AssistantModel) -> some View {
+        Menu {
+            Picker("对话模型", selection: Binding(get: { model.selectedModel ?? selection }, set: model.chooseModel)) {
+                ForEach(model.assistantModels, id: \.self) { choice in
+                    Text("\(choice.title) · \(choice.subtitle)").tag(choice)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            HStack(spacing: 6) {
+                Circle().fill(AssistantTheme.accent).frame(width: 7, height: 7)
+                Text(selection.title).font(.subheadline.weight(.semibold))
+                if selection == .plus {
+                    Text("默认").font(.caption).foregroundStyle(AssistantTheme.muted)
+                }
+                Image(systemName: "chevron.down").font(.caption.bold()).foregroundStyle(AssistantTheme.muted)
+            }
+            .lineLimit(1).minimumScaleFactor(0.8)
+            .padding(.horizontal, 12).padding(.vertical, 9)
+            .background(AssistantTheme.panel, in: Capsule())
+            .overlay(Capsule().strokeBorder(AssistantTheme.edge, lineWidth: 0.75))
+            .frame(minHeight: 44)
+        }
+        .disabled(model.isSubmitting || model.isSwitchingConversation)
+        .accessibilityLabel("切换对话模型")
+        .accessibilityValue(selection.title)
+        .accessibilityHint("从下一条消息生效")
+        .accessibilityIdentifier("assistantModelPicker")
+    }
+
     var assistantHeader: some View {
-        HStack(spacing: 9) {
+        HStack(spacing: model.selectedModel == nil ? 9 : 0) {
             if assistantHomeVisible {
-                AssistantMark()
+                AssistantMark().padding(.trailing, model.selectedModel == nil ? 0 : 9)
             } else {
                 Button {
                     composing = false
@@ -756,11 +786,13 @@ private extension AIAnalysisView {
                 .accessibilityLabel("返回助手首页")
                 .accessibilityIdentifier("assistantBack")
             }
-            Text("时序助手").font(assistantHomeVisible ? .title2.bold() : .headline)
-                .lineLimit(1).minimumScaleFactor(0.8).accessibilityAddTraits(.isHeader)
+            if assistantHomeVisible || model.selectedModel == nil {
+                Text("时序助手").font(assistantHomeVisible ? .title2.bold() : .headline)
+                    .lineLimit(1).minimumScaleFactor(0.8).accessibilityAddTraits(.isHeader)
+            }
             Spacer(minLength: 0)
             Button(action: openSidebar) {
-                if assistantHomeVisible {
+                if assistantHomeVisible && model.selectedModel == nil {
                     Label("会话", systemImage: "clock.arrow.circlepath")
                         .padding(.horizontal, 14).padding(.vertical, 9)
                         .background(AssistantTheme.panel, in: Capsule())
@@ -776,8 +808,12 @@ private extension AIAnalysisView {
                     Task { await model.newConversation() }
                 } label: {
                     Label("新会话", systemImage: "square.and.pencil")
-                        .frame(minHeight: 44)
+                        .labelStyle(.iconOnly)
+                        .font(.body).frame(width: 44, height: 44)
                 }.accessibilityIdentifier("newAnalysisConversation")
+            }
+            if let selection = model.selectedModel {
+                assistantModelMenu(selection)
             }
         }
         .font(.subheadline.weight(.medium))

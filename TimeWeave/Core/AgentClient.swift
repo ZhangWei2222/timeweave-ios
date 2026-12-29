@@ -73,6 +73,7 @@ struct AgentCapabilities: Codable, Equatable, Sendable {
     var dailyReviews: Bool? = nil
     var conversationManagement: Bool? = nil
     var assistantChat: Bool? = nil
+    var assistantModels: [String]? = nil
     var webSearch: Bool? = nil
     var deviceTools: Bool? = nil
     var pageObservation: Bool? = nil
@@ -80,7 +81,7 @@ struct AgentCapabilities: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version", conversations, memories, analysisEntries = "analysis_entries"
         case dailyReviews = "daily_reviews", conversationManagement = "conversation_management"
-        case assistantChat = "assistant_chat", webSearch = "web_search", deviceTools = "device_tools"
+        case assistantModels = "assistant_models", assistantChat = "assistant_chat", webSearch = "web_search", deviceTools = "device_tools"
         case pageObservation = "page_observation", pageVision = "page_vision"
     }
 }
@@ -166,6 +167,7 @@ struct ConversationTurn: Codable, Equatable, Identifiable, Sendable {
 
     var needsInteraction: Bool { status == .running && deviceCall != nil }
 
+    let model: String?
     let webSearch: Bool?
     let timezone: String?
     let status: ConversationTurnStatus
@@ -182,7 +184,7 @@ struct ConversationTurn: Codable, Equatable, Identifiable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id = "turn_id", conversationID = "conversation_id", messageID = "message_id", threadID = "thread_id"
-        case action, timezone, webSearch = "web_search"
+        case action, timezone, model, webSearch = "web_search"
         case deviceTools = "device_tools", deviceCall = "device_call", deviceSteps = "device_steps", deviceOutcome = "device_outcome"
         case question, periodDays = "period_days", status, runID = "run_id", answer
         case errorCode = "error_code", errorMessage = "error_message", retryable
@@ -202,6 +204,7 @@ struct ConversationTurn: Codable, Equatable, Identifiable, Sendable {
         deviceTools = try values.decodeIfPresent([String].self, forKey: .deviceTools)
         deviceSteps = try values.decodeIfPresent([DeviceStep].self, forKey: .deviceSteps) ?? []
         deviceOutcome = try values.decodeIfPresent(String.self, forKey: .deviceOutcome)
+        model = try values.decodeIfPresent(String.self, forKey: .model)
         webSearch = try values.decodeIfPresent(Bool.self, forKey: .webSearch)
         timezone = try values.decodeIfPresent(String.self, forKey: .timezone)
         status = try values.decode(ConversationTurnStatus.self, forKey: .status)

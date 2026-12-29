@@ -13,6 +13,9 @@ def plan(messages):
     last = messages[-1]
     if last["role"] == "user":
         question = last["content"]
+        if question == "接着说":
+            assert any(m["role"] == "assistant" and "倒计时" in m["content"] for m in messages)
+            return "刚才的倒计时已取消。"
         if "电量" in question:
             return "device_status", {}
         if "iPhone duo" in question:
@@ -75,6 +78,13 @@ class ScriptedModel(http.server.BaseHTTPRequestHandler):
         assert "get_time_analysis_snapshot" not in tools
         assert "web_lookup" not in tools
         messages = request["messages"]
+        # The first conversation includes a device round-trip. Changing the
+        # picker while it waits must not reroute the continuation.
+        first_chat = any(m["role"] == "user" and "电量" in m["content"] for m in messages)
+        expected = "qwen4-max" if first_chat else "qwen3.7-plus"
+        if messages[-1]["content"] == "接着说":
+            expected = "qwen3.8-flash"
+        assert request["model"] == expected, (request["model"], expected)
         step = plan(messages)
         response = {"role": "assistant"}
         if isinstance(step, tuple):
@@ -115,7 +125,7 @@ def main():
                        SELFWEAVE_SERVER_ACCESS_TOKEN="simulator-fixture-0000000000000000",
                        SELFWEAVE_VISION_BASE_URL=f"http://127.0.0.1:{model.server_port}",
                        SELFWEAVE_VISION_API_KEY="local-visual", SELFWEAVE_VISION_MODEL="visual-fixture",
-                       SELFWEAVE_MODEL_API_KEY="local-fixture", SELFWEAVE_MODEL_NAME="scripted")
+                       SELFWEAVE_MODEL_API_KEY="local-fixture", SELFWEAVE_MODEL_NAME="qwen-plus")
             with subprocess.Popen([binary, "--listen", "127.0.0.1:18791"], cwd=temp, env=env,
                                   stderr=subprocess.PIPE, text=True) as server:
                 try:
