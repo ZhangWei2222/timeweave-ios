@@ -50,7 +50,7 @@ class ComparisonTests(unittest.TestCase):
 
         if args[:2] == (cli.XCRUN, "swiftc"):
             self.assertEqual([path.name for path in args[2:-2]], [
-                "AssistantSession.swift", "AssistantAction.swift", "ShoppingComparison.swift",
+                "AssistantSession.swift", "AssistantAction.swift", "PageObservation.swift", "ShoppingComparison.swift",
                 "ShoppingVision.swift", "ShoppingOCR.swift"])
             self.reader = args[-1]
             self.assertEqual(self.reader.parent.stat().st_mode & 0o077, 0)

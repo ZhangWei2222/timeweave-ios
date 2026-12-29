@@ -263,6 +263,15 @@ final class AnalysisServiceSettings: ObservableObject {
     }
 
     func makeClient(session: URLSession? = nil) throws -> AgentClient {
+#if DEBUG && targetEnvironment(simulator) && TIMEWEAVE_AGENT_INTEGRATION
+        // The entire integration build shares a disposable loopback service.
+        // No saved server, Keychain, personal token or real ledger.
+        let flags = ProcessInfo.processInfo.arguments
+        if flags.contains("--reset-ledger-for-ui-testing"), flags.contains("--test-agent-loop"),
+           let url = URL(string: "http://127.0.0.1:18791") {
+            return AgentClient(baseURL: url, accessToken: "simulator-fixture-0000000000000000")
+        }
+#endif
         let endpoint = try AnalysisEndpoint(address: remoteAddress)
         let key = if let accountID, accountID != "remote" { sessionKey(for: accountID) } else { endpoint.origin }
         let token = try requiredToken(origin: key)

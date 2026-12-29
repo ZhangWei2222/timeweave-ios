@@ -132,7 +132,7 @@ struct AssistantHome<Composer: View>: View {
             Button { compose("请帮我拟一条简洁自然的回复，只给出可复制的草稿。对方说：") } label: {
                 Label("帮我回复", systemImage: "text.bubble")
             }
-            ShoppingAutoRunToggle()
+            ShoppingAutoRunToggle(supportsPageVision: model.supportsPageVision)
             Divider()
             Button(action: showSettings) { Label("账号与服务", systemImage: "person.crop.circle") }
         } label: { more("手机能力") }

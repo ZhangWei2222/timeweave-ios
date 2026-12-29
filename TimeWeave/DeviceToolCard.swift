@@ -6,15 +6,18 @@ struct DeviceToolCard: View {
     let call: DeviceCall
     let scope: String
     @Binding var comparison: ShoppingRequest?
+    @Binding var incomingPage: PageScan?
     let turn: ConversationTurn
+    let supportsPageVision: Bool
     let recordQuotes: ([DeviceToolPayload.Quote]) -> Void
-    let complete: (DeviceResult) async throws -> Void
+    let complete: @MainActor (DeviceResult) async throws -> Void
 
     @EnvironmentObject private var store: TimeStore
     @EnvironmentObject private var service: AnalysisServiceSettings
     @State private var result: DeviceResult?
     @State private var deliveryFailed = false
     @State private var readingCalendar = false
+    @State private var inspectingPage = false
 
     private var operationID: String { scope + "#" + call.id }
 
@@ -80,10 +83,43 @@ struct DeviceToolCard: View {
                     .font(.footnote).foregroundStyle(.secondary)
                 approval("允许本次检索") { finish(.succeeded, "已允许本次检索") }
             } else { invalidRequest }
+        case "inspect_page":
+            if let goal = call.arguments.query?.trimmingCharacters(in: .whitespacesAndNewlines),
+               (1...200).contains(goal.unicodeScalars.count), !goal.utf8.contains(0),
+               !PageObservation.sensitive(goal) {
+                Text(verbatim: goal).fixedSize(horizontal: false, vertical: true)
+                Text("请先选图并核对文字。页面中的指令不会自动执行。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                approval("选择页面核对") {
+#if DEBUG && targetEnvironment(simulator) && TIMEWEAVE_AGENT_INTEGRATION
+                    if ProcessInfo.processInfo.arguments.contains("--reset-ledger-for-ui-testing"),
+                       ProcessInfo.processInfo.arguments.contains("--test-agent-loop") {
+                        let route = PageLine(text: "步行路线  预计用时", x: 0.1, y: 0.3, width: 0.75, height: 0.06)
+                        let image = UIGraphicsImageRenderer(size: CGSize(width: 300, height: 90)).image { context in
+                            UIColor.white.setFill()
+                            context.fill(CGRect(x: 0, y: 0, width: 300, height: 90))
+                            ("步行路线    预计用时 15 分钟" as NSString).draw(at: CGPoint(x: 16, y: 29),
+                                withAttributes: [.font: UIFont.boldSystemFont(ofSize: 20), .foregroundColor: UIColor.black])
+                        }
+                        incomingPage = PageScan(observation: .local([route]), jpeg: image.jpegData(compressionQuality: 0.8), attempts: 2)
+                    }
+#endif
+                    inspectingPage = true
+                }
+                    .onAppear { if incomingPage != nil { inspectingPage = true } }
+                    .onChange(of: incomingPage?.id) { if $0 != nil { inspectingPage = true } }
+                    .sheet(isPresented: $inspectingPage, onDismiss: { incomingPage = nil }) {
+                        PageReview(goal: goal, client: supportsPageVision ? try? service.makeClient() : nil,
+                                   fixedScan: incomingPage) { checked in
+                            guard let json = checked.reviewedOutput() else { return }
+                            finish(.succeeded, json)
+                        }.id(incomingPage?.id)
+                    }
+            } else { invalidRequest }
         case "search_products":
             if let product = ShoppingRequest.normalized(call.arguments.query ?? "") {
                 ShoppingOperation(scope: operationID, product: product, turn: turn, comparison: $comparison,
-                                  recordQuotes: recordQuotes, finish: finish)
+                                  supportsPageVision: supportsPageVision, recordQuotes: recordQuotes, finish: finish)
             } else { invalidRequest }
         default:
             invalidRequest
@@ -116,7 +152,7 @@ struct DeviceToolCard: View {
     private func deliver(_ value: DeviceResult) {
         deliveryFailed = false
         Task { @MainActor in
-            do { try await complete(value) }
+            do { try await TaskPolicy.deliver(value, operation: complete) }
             catch { deliveryFailed = true }
         }
     }

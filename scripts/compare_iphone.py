@@ -101,7 +101,7 @@ def installed(identifier):
 
 
 def compile_reader(executable):
-    files = ("AssistantSession", "AssistantAction", "ShoppingComparison", "ShoppingVision")
+    files = ("AssistantSession", "AssistantAction", "PageObservation", "ShoppingComparison", "ShoppingVision")
     sources = [ROOT / "TimeWeave/Core" / (name + ".swift") for name in files]
     try:
         run(XCRUN, "swiftc", *sources, ROOT / "scripts/ShoppingOCR.swift",

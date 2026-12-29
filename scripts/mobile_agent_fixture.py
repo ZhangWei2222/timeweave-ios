@@ -1,4 +1,4 @@
-"""Loopback model and simulator-only shopping receipt. No real credentials or ledgers."""
+"""Loopback model and simulator-only page and price receipts. No real credentials or ledgers."""
 import argparse
 import http.server
 import json
@@ -21,6 +21,8 @@ def plan(messages):
             return "search_products", {"query": question.removeprefix("帮我比价").strip()}
         if "最近七天" in question:
             return "time_summary", {"days": 7}
+        if "步行" in question:
+            return "inspect_page", {"query": "核对路线页的预计步行时间"}
         raise ValueError("unexpected question")
     assert last["role"] == "tool"
     result = json.loads(last["content"])
@@ -35,12 +37,19 @@ def plan(messages):
         return "已读取手机状态，未启动倒计时。"
     if result["name"] == "search_products":
         if result["status"] == "succeeded":
+            assert result["outcome"] == "partial"
             rows = json.loads(result["output"])
             assert [row.get("price") for row in rows] == [None, "21.9", None]
             assert [row["source"] for row in rows] == ["淘宝", "京东", "拼多多"]
             return "只有一家有效报价，不能判断哪家更便宜。"
         assert result["status"] == "declined"
         return "没有查询价格。"
+    if result["name"] == "inspect_page":
+        reviewed = json.loads(result["output"])
+        assert result["outcome"] == "completed" and reviewed["goal_confirmed"]
+        assert reviewed["summary"] == "预计步行 15 分钟"
+        assert not ({"lines", "jpeg", "image_base64"} & reviewed.keys())
+        return "页面显示预计步行 15 分钟。"
     if result["name"] == "time_summary":
         assert result["status"] == "succeeded" and "没有已完成的记录" in result["output"]
         return "测试账本没有已完成的记录。"
@@ -50,6 +59,18 @@ def plan(messages):
 class ScriptedModel(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if request["model"] == "visual-fixture":
+            self.server.visual_calls += 1
+            assert self.headers["Authorization"] == "Bearer local-visual"
+            assert set(request) == {"model", "max_tokens", "messages"}
+            system, task = request["messages"]
+            assert system["role"] == "system" and task["role"] == "user"
+            goal, image = task["content"]
+            assert goal["text"] == "核对路线页的预计步行时间"
+            assert image["image_url"]["url"].startswith("data:image/jpeg;base64,/9j/")
+            page = {"schema_version": 1, "state": "ready", "summary": "预计步行 15 分钟",
+                    "lines": [{"text": "预计用时 15 分钟", "x": 0.40, "y": 0.34, "width": 0.49, "height": 0.28}]}
+            return self.reply({"role": "assistant", "content": json.dumps(page, ensure_ascii=False)})
         tools = {tool["function"]["name"] for tool in request["tools"]}
         assert "get_time_analysis_snapshot" not in tools
         assert "web_lookup" not in tools
@@ -65,6 +86,9 @@ class ScriptedModel(http.server.BaseHTTPRequestHandler):
             ]
         else:
             response["content"] = step
+        self.reply(response)
+
+    def reply(self, response):
         body = json.dumps({"choices": [{"message": response}]}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -84,9 +108,13 @@ def main():
         binary = Path(temp) / "server"
         subprocess.run(["go", "build", "-o", binary, "./cmd/selfweave-server"], cwd=args.agent, check=True)
         with http.server.ThreadingHTTPServer(("127.0.0.1", 0), ScriptedModel) as model:
+            model.visual_calls = 0
             threading.Thread(target=model.serve_forever, daemon=True).start()
             env = {k: v for k, v in os.environ.items() if not k.startswith("SELFWEAVE_")}
             env.update(SELFWEAVE_MODEL_BASE_URL=f"http://127.0.0.1:{model.server_port}",
+                       SELFWEAVE_SERVER_ACCESS_TOKEN="simulator-fixture-0000000000000000",
+                       SELFWEAVE_VISION_BASE_URL=f"http://127.0.0.1:{model.server_port}",
+                       SELFWEAVE_VISION_API_KEY="local-visual", SELFWEAVE_VISION_MODEL="visual-fixture",
                        SELFWEAVE_MODEL_API_KEY="local-fixture", SELFWEAVE_MODEL_NAME="scripted")
             with subprocess.Popen([binary, "--listen", "127.0.0.1:18791"], cwd=temp, env=env,
                                   stderr=subprocess.PIPE, text=True) as server:
@@ -104,6 +132,7 @@ def main():
                         "SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) DEBUG TIMEWEAVE_AGENT_INTEGRATION",
                         "CODE_SIGN_IDENTITY=-", "test"
                     ], cwd=root, check=True)
+                    assert model.visual_calls == 1, "expected only the explicitly approved upload"
                 finally:
                     server.terminate()
                     model.shutdown()

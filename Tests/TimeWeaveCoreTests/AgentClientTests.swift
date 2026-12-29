@@ -755,6 +755,55 @@ final class AgentClientTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(ledger, original)
     }
 
+    func testPageReviewOnlyTransmitsApprovedPixelsAndGoal() async throws {
+        let client = AgentClient(session: stubSession(), baseURL: URL(string: "https://agent.example.com")!, accessToken: "paired")
+        let image = Data([0xff, 0xd8, 0x00, 0xff, 0xd9])
+        let local = PageObservation(state: .ready, summary: "不会发送本机文字", lines: [])
+        let scan = PageScan(observation: local, jpeg: image, attempts: 2)
+        let calls = LockedCounter()
+        StubURLProtocol.set { request in
+            calls.increment()
+            XCTAssertEqual(request.url?.path, "/v1/page-observations")
+            XCTAssertEqual(request.httpMethod, "POST")
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer paired")
+            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: requestBodyData(request)) as? [String: Any])
+            XCTAssertEqual(Set(body.keys), ["schema_version", "goal", "image_base64"])
+            XCTAssertEqual(body["goal"] as? String, "步行要多久")
+            XCTAssertEqual(body["image_base64"] as? String, image.base64EncodedString())
+            return (200, Data(#"{"schema_version":1,"state":"ready","summary":"预计步行 15 分钟","lines":[{"text":"15 分钟","x":0.2,"y":0.3,"width":0.2,"height":0.04}]}"#.utf8))
+        }
+        let result = try await client.reviewPage(goal: "步行要多久", scan: scan)
+        XCTAssertEqual(result.lines.first?.text, "15 分钟")
+        XCTAssertFalse(result.goalConfirmed)
+        for (goal, input) in [("", scan), ("查看验证码", scan), ("步行要多久", PageScan(observation: local, jpeg: nil, attempts: 1)),
+                              ("步行要多久", PageScan(observation: .init(state: .blocked, summary: "", lines: []), jpeg: image, attempts: 1))] {
+            do {
+                _ = try await client.reviewPage(goal: goal, scan: input)
+                XCTFail("blocked request")
+            } catch {}
+        }
+        XCTAssertEqual(calls.value, 1)
+    }
+
+    func testVisionRejectsMalformedResponsesAndNeverRetriesImage() async throws {
+        let client = AgentClient(session: stubSession(), baseURL: URL(string: "https://agent.example.com")!, accessToken: "paired")
+        let scan = PageScan(observation: .local([]), jpeg: Data([0xff, 0xd8]), attempts: 2)
+        for response in [
+            #"{"schema_version":1,"state":"ready","summary":"内容","lines":[{"text":"金额","x":0.9,"y":0,"width":0.3,"height":0.1}]}"#,
+            #"{"schema_version":1,"state":"loading","summary":"","lines":[{"text":"价格","x":0,"y":0,"width":1,"height":1}]}"#,
+            #"{"schema_version":2,"state":"ready","summary":"内容","lines":[]}"#,
+            #"{"schema_version":1,"state":"execute","summary":"危险","lines":[]}"#
+        ] {
+            let calls = LockedCounter()
+            StubURLProtocol.set { _ in calls.increment(); return (200, Data(response.utf8)) }
+            do {
+                _ = try await client.reviewPage(goal: "核对页面", scan: scan)
+                XCTFail("invalid response")
+            } catch {}
+            XCTAssertEqual(calls.value, 1)
+        }
+    }
+
     private func stubSession() -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [StubURLProtocol.self]

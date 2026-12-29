@@ -17,6 +17,8 @@ struct AIAnalysisView: View {
     @State private var localProposal: LocalProposal?
     @State private var comparison: ShoppingRequest?
     @State private var deviceComparison: ShoppingRequest?
+    @State private var incomingPage: PageScan?
+    @State private var inspectionPage: PageScan?
     // Public conversation history only carries a step status. Keep the checked
     // rows in this open conversation, never in storage or reconstructed from text.
     @State private var shoppingReceipts: [String: [DeviceToolPayload.Quote]] = [:]
@@ -40,17 +42,7 @@ struct AIAnalysisView: View {
         self.showRecords = showRecords
         self.service = service
         _model = StateObject(wrappedValue: AIChatViewModel(
-            clientProvider: {
-#if DEBUG && targetEnvironment(simulator) && TIMEWEAVE_AGENT_INTEGRATION
-                // Explicit integration build only. No Keychain, saved server or live ledger.
-                let flags = ProcessInfo.processInfo.arguments
-                if flags.contains("--reset-ledger-for-ui-testing"), flags.contains("--test-agent-loop"),
-                   let url = URL(string: "http://127.0.0.1:18791") {
-                    return AgentClient(baseURL: url)
-                }
-#endif
-                return try service.makeClient()
-            },
+            clientProvider: { try service.makeClient() },
             serviceScope: {
                 service.remoteAddress + "#" + (service.accountID ?? "remote")
                     + (isAssistant ? "#" + String(describing: service.revision) : "")
@@ -150,6 +142,12 @@ struct AIAnalysisView: View {
         .sheet(item: $comparison) { item in
             AssistantCompare(request: item, onCompose: importDraft).id(item.id)
         }
+        .sheet(item: $incomingPage) { page in
+            PageReview(goal: "提取页面关键信息，保留数字和单位", client: model.supportsPageVision ? try? service.makeClient() : nil,
+                       confirmation: PageReview.draftAction, fixedScan: page) { result in
+                importDraft(PageReview.draftPrefix + result.summary)
+            }.id(page.id)
+        }
         .sheet(isPresented: $showAgenda) { AssistantAgenda(tomorrow: agendaTomorrow, onCompose: importDraft) }
         .confirmationDialog("输入框里已有草稿。如何处理新内容？", isPresented: Binding(
             get: { incomingDraft != nil }, set: { if !$0 { incomingDraft = nil } }
@@ -162,6 +160,9 @@ struct AIAnalysisView: View {
         .onChange(of: inbox.pending?.id) { _ in receiveIntent() }
         .task { await model.load() }
         .onChange(of: service.revision) { _ in
+            incomingPage = nil
+            inspectionPage = nil
+            deviceComparison = nil
             sidebarOpen = false
             shoppingReceipts.removeAll()
             if !model.isAssistant { model.serviceConfigurationChanged() }
@@ -173,7 +174,10 @@ struct AIAnalysisView: View {
             showReplyTools = false
             directDraft = nil
         }
-        .onChange(of: model.pendingDeviceCall?.id) { _ in deviceComparison = nil }
+        .onChange(of: model.pendingDeviceCall?.id) { _ in
+            deviceComparison = nil
+            inspectionPage = nil
+        }
         .onChange(of: model.currentConversation) { item in
             if let item, item.reviewDate != nil, item.turns.first?.status == .completed { reviews.markRead(item.id) }
         }
@@ -842,7 +846,8 @@ private extension AIAnalysisView {
             if let turn = activeTurn, let call = model.pendingDeviceCall {
                 let scope = receiptID(turn)
                 let operationID = scope + "#" + call.id
-                DeviceToolCard(call: call, scope: scope, comparison: $deviceComparison, turn: turn, recordQuotes: { quotes in
+                DeviceToolCard(call: call, scope: scope, comparison: $deviceComparison, incomingPage: $inspectionPage, turn: turn,
+                               supportsPageVision: model.supportsPageVision, recordQuotes: { quotes in
                     shoppingReceipts[operationID] = quotes
                 }) { result in
                     try await model.submitDeviceResult(result, for: turn)
@@ -863,6 +868,12 @@ private extension AIAnalysisView {
     @ViewBuilder func deviceSteps(_ turn: ConversationTurn) -> some View {
         if !turn.deviceSteps.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
+                if turn.deviceSteps.count > 1, turn.status == .completed, turn.deviceOutcome != nil {
+                    let verified = turn.deviceSteps.filter { $0.completion == .completed }.count
+                    Text("手机操作 · 已核实 \(verified)/\(turn.deviceSteps.count) 项")
+                        .font(.subheadline.weight(.semibold))
+                        .accessibilityIdentifier("deviceOutcomeSummary")
+                }
                 ForEach(turn.deviceSteps, id: \.id) { step in
                     if step.name == "search_products" {
                         if let quotes = shoppingReceipts[receiptID(turn) + "#" + step.id] {
@@ -871,15 +882,16 @@ private extension AIAnalysisView {
                             HStack {
                                 Label(step.label, systemImage: "tag")
                                 Spacer(minLength: 6)
-                                Text(step.status == "succeeded" ? "未保留报价明细" : step.outcome)
+                                Text(step.outcome)
                                     .foregroundStyle(AssistantTheme.muted)
                             }.accessibilityElement(children: .combine)
                         }
                     } else {
-                        let success = step.status == "succeeded"
+                        let success = step.completion == .completed
+                        let opened = step.completion == .handedOff
                         HStack(spacing: 8) {
-                            Image(systemName: success ? "checkmark.circle.fill" : "exclamationmark.circle")
-                                .foregroundStyle(success ? Color.green : Color.orange)
+                            Image(systemName: success ? "checkmark.circle.fill" : (opened ? "arrow.up.forward.circle" : "exclamationmark.circle"))
+                                .foregroundStyle(success ? Color.green : (opened ? AssistantTheme.accent : Color.orange))
                                 .accessibilityHidden(true)
                             Text(step.label)
                             Spacer(minLength: 6)
@@ -916,6 +928,12 @@ private extension AIAnalysisView {
         localProposal = nil
         webQuery = nil
         switch content {
+        case .page(let page):
+            if model.pendingDeviceCall?.name == "inspect_page" {
+                inspectionPage = page
+            } else {
+                incomingPage = page
+            }
         case .text(let text):
             comparison = nil
             if model.currentConversation != nil { model.returnHome() }
@@ -1115,7 +1133,7 @@ private extension AIAnalysisView {
     }
 
     var inputTools: some View {
-        AssistantCaptureBar(onImport: importDraft, onDictation: importDictation)
+        AssistantCaptureBar(supportsPageVision: model.supportsPageVision, onImport: importDraft, onDictation: importDictation)
             .id("\(service.revision)-\(model.currentConversation?.id ?? "home")")
     }
 

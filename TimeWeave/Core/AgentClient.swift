@@ -75,7 +75,14 @@ struct AgentCapabilities: Codable, Equatable, Sendable {
     var assistantChat: Bool? = nil
     var webSearch: Bool? = nil
     var deviceTools: Bool? = nil
-    enum CodingKeys: String, CodingKey { case schemaVersion = "schema_version", conversations, memories, analysisEntries = "analysis_entries", dailyReviews = "daily_reviews", conversationManagement = "conversation_management", assistantChat = "assistant_chat", webSearch = "web_search", deviceTools = "device_tools" }
+    var pageObservation: Bool? = nil
+    var pageVision: Bool? = nil
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version", conversations, memories, analysisEntries = "analysis_entries"
+        case dailyReviews = "daily_reviews", conversationManagement = "conversation_management"
+        case assistantChat = "assistant_chat", webSearch = "web_search", deviceTools = "device_tools"
+        case pageObservation = "page_observation", pageVision = "page_vision"
+    }
 }
 
 struct ConversationSummary: Codable, Equatable, Identifiable, Sendable {
@@ -155,6 +162,7 @@ struct ConversationTurn: Codable, Equatable, Identifiable, Sendable {
     let deviceTools: [String]?
     let deviceCall: DeviceCall?
     let deviceSteps: [DeviceStep]
+    let deviceOutcome: String?
 
     var needsInteraction: Bool { status == .running && deviceCall != nil }
 
@@ -175,7 +183,7 @@ struct ConversationTurn: Codable, Equatable, Identifiable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id = "turn_id", conversationID = "conversation_id", messageID = "message_id", threadID = "thread_id"
         case action, timezone, webSearch = "web_search"
-        case deviceTools = "device_tools", deviceCall = "device_call", deviceSteps = "device_steps"
+        case deviceTools = "device_tools", deviceCall = "device_call", deviceSteps = "device_steps", deviceOutcome = "device_outcome"
         case question, periodDays = "period_days", status, runID = "run_id", answer
         case errorCode = "error_code", errorMessage = "error_message", retryable
         case steeredInputs = "steered_inputs", targetTurnID = "target_turn_id"
@@ -193,6 +201,7 @@ struct ConversationTurn: Codable, Equatable, Identifiable, Sendable {
         action = try? values.decode(AssistantProposal.self, forKey: .action)
         deviceTools = try values.decodeIfPresent([String].self, forKey: .deviceTools)
         deviceSteps = try values.decodeIfPresent([DeviceStep].self, forKey: .deviceSteps) ?? []
+        deviceOutcome = try values.decodeIfPresent(String.self, forKey: .deviceOutcome)
         webSearch = try values.decodeIfPresent(Bool.self, forKey: .webSearch)
         timezone = try values.decodeIfPresent(String.self, forKey: .timezone)
         status = try values.decode(ConversationTurnStatus.self, forKey: .status)
@@ -385,6 +394,47 @@ struct AgentClient: AgentAnalyzing, AgentConversing {
 
     func capabilities() async throws -> AgentCapabilities {
         try await getJSON(path: ["v1", "capabilities"], as: AgentCapabilities.self)
+    }
+
+    /// One explicit review of the exact preview selected by the owner. No
+    /// conversation, ledger, OCR transcript, tool definitions or automatic retry.
+    func reviewPage(goal: String, scan: PageScan) async throws -> PageObservation {
+        struct Request: Encodable {
+            let schema_version = 1
+            let goal: String
+            let image_base64: Data
+        }
+        struct Response: Decodable {
+            let schema_version: Int
+            let state: PageState
+            let summary: String
+            let lines: [PageLine]
+        }
+        let question = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard scan.observation.canRequestVision, let jpeg = scan.jpeg,
+              jpeg.starts(with: [0xff, 0xd8]), jpeg.count <= 2 * 1024 * 1024,
+              (1...200).contains(question.unicodeScalars.count), !question.utf8.contains(0),
+              !PageObservation.sensitive(question) else {
+            throw AgentClientError.configuration("此页面或问题不适合云端复核。")
+        }
+        try Task.checkCancellation()
+        let response = try await requestJSON(path: ["v1", "page-observations"], method: "POST",
+            body: JSONEncoder().encode(Request(goal: question, image_base64: jpeg)),
+            expectedStatus: [200], as: Response.self)
+        guard response.schema_version == 1, response.summary.unicodeScalars.count <= 500,
+              !response.summary.utf8.contains(0), response.lines.count <= 80,
+              response.lines.allSatisfy(\.valid) else { throw AgentClientError.invalidResponse }
+        if response.state != .ready {
+            guard response.lines.isEmpty else { throw AgentClientError.invalidResponse }
+            return PageObservation(state: response.state, summary: "", lines: [])
+        }
+        guard !response.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !response.lines.isEmpty
+        else { throw AgentClientError.invalidResponse }
+        let result = PageObservation(state: response.state, summary: response.summary, lines: response.lines)
+        if result.containsSensitiveInfo {
+            return PageObservation(state: .blocked, summary: "", lines: [])
+        }
+        return result
     }
 
     func redeemDevicePairing(code: String) async throws -> String {

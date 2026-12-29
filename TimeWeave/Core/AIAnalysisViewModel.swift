@@ -86,6 +86,8 @@ final class AIChatViewModel: ObservableObject {
     let isAssistant: Bool
     @Published private(set) var supportsWebSearch = false
     @Published private(set) var supportsDeviceTools = false
+    @Published private(set) var supportsPageObservation = false
+    @Published private(set) var supportsPageVision = false
 
     var pendingDeviceCall: DeviceCall? {
         guard supportsDeviceTools, deviceScope == serviceScope(), let conversation = currentConversation,
@@ -205,6 +207,8 @@ final class AIChatViewModel: ObservableObject {
             }
             supportsWebSearch = isAssistant && capabilities.webSearch == true
             supportsDeviceTools = isAssistant && capabilities.deviceTools == true
+            supportsPageObservation = supportsDeviceTools && capabilities.pageObservation == true
+            supportsPageVision = supportsPageObservation && capabilities.pageVision == true
             deviceScope = supportsDeviceTools ? scope : nil
             supportsDetails = capabilities.analysisEntries == true
             supportsManagement = capabilities.conversationManagement == true
@@ -274,7 +278,8 @@ final class AIChatViewModel: ObservableObject {
             $0.question == question && $0.period == effectivePeriod && $0.webSearch == webSearch ? $0 : nil
         }
             ?? PendingSubmission(question: question, messageID: UUID().uuidString.lowercased(), period: effectivePeriod, webSearch: webSearch,
-                                 deviceTools: supportsDeviceTools && !webSearch ? DeviceTools.available(web: supportsWebSearch) : nil)
+                                 deviceTools: supportsDeviceTools && !webSearch ?
+                                     DeviceTools.available(web: supportsWebSearch, pageObservation: supportsPageObservation) : nil)
         if direct, isAssistant, supportsDeviceTools, !webSearch, deviceScope == serviceScope() {
             DeviceUserInput.shared.register(id: submission.messageID, question: question, scope: serviceScope())
         } else if isAssistant {
@@ -426,6 +431,8 @@ final class AIChatViewModel: ObservableObject {
         drafts.removeAll()
         supportsWebSearch = false
         supportsDeviceTools = false
+        supportsPageObservation = false
+        supportsPageVision = false
         deviceScope = nil
         homeDraft = ""
         draft = ""

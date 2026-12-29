@@ -1,34 +1,34 @@
 import AVFoundation
-import ImageIO
 import PDFKit
 import PhotosUI
 import Speech
 import SwiftUI
 import UniformTypeIdentifiers
-import Vision
 
-/// The app and the foreground screenshot shortcut use the same local recognizer.
+/// Manual attachments stay local and editable. A page's task eligibility
+/// determines whether to retry recognition, never which lines to import.
 enum AssistantReader {
     @concurrent
     static func image(_ data: Data) async throws -> String {
         try Task.checkCancellation()
         guard data.count <= AssistantImport.maxBytes else { throw AssistantImport.Issue.tooLarge }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 3600
-        ]
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
-        else { throw AssistantImport.Issue.unreadableImage }
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.recognitionLanguages = ["zh-Hans", "en-US"]
-        request.usesLanguageCorrection = true
-        try VNImageRequestHandler(cgImage: image).perform([request])
-        try Task.checkCancellation()
-        let lines = request.results?.compactMap { $0.topCandidates(1).first?.string } ?? []
-        return try AssistantImport.draft(lines.joined(separator: "\n"))
+        do {
+            let source = try PageReader.input(data)
+            let read = try TaskPolicy.read({ retry in
+                // The first pass retains the original spelling correction. A
+                // failed small-text pass must not discard a usable first read.
+                return try PageReader.lines(source, smallText: retry, languageCorrection: !retry)
+            }, assess: { PageObservation.local($0).evidence }, choose: { first, second in
+                let previous = first.map(\.text).joined()
+                let next = second.map(\.text).joined()
+                if next.isEmpty || next.contains("�") { return first }
+                return previous.contains("�") || next.count > previous.count ? second : first
+            })
+            try Task.checkCancellation()
+            return try AssistantImport.draft(read.value.map(\.text).joined(separator: "\n"))
+        } catch is PageReader.Issue {
+            throw AssistantImport.Issue.unreadableImage
+        }
     }
 
     @concurrent
@@ -58,8 +58,10 @@ enum AssistantReader {
 }
 
 struct AssistantCaptureBar: View {
+    let supportsPageVision: Bool
     let onImport: (String) -> Void
     let onDictation: (String) -> Void
+    @EnvironmentObject private var service: AnalysisServiceSettings
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var dictation = AssistantDictation()
     @State private var photos: [PhotosPickerItem] = []
@@ -68,7 +70,7 @@ struct AssistantCaptureBar: View {
     @State private var askingForCamera = false
     @State private var camera = false
     @State private var cameraImage: Data?
-    @State private var instructions = false
+    @State private var reviewingPage = false
     @State private var preview: Preview?
     @State private var work: Task<Void, Never>?
     @State private var issue: String?
@@ -147,10 +149,11 @@ struct AssistantCaptureBar: View {
         } message: {
             Text(issue ?? "")
         }
-        .alert("用快捷指令问屏幕", isPresented: $instructions) {
-            Button("知道了", role: .cancel) {}
-        } message: {
-            Text("在「快捷指令」新建指令，依次添加「截屏」和「问屏幕」，把截图传入。可将指令绑定到操作按钮。\n\n也可从「附件」选择已有截图。助手在本机识别文字，核对后再发送。")
+        .sheet(isPresented: $reviewingPage) {
+            PageReview(goal: "提取页面关键信息，保留数字和单位", client: supportsPageVision ? try? service.makeClient() : nil,
+                       confirmation: PageReview.draftAction) { page in
+                onImport(PageReview.draftPrefix + page.summary)
+            }
         }
         .onChange(of: scenePhase) { phase in
             if phase == .background { dictation.interrupt() }
@@ -183,7 +186,7 @@ struct AssistantCaptureBar: View {
                     Button { filePicker = true } label: { Label("文件", systemImage: "doc") }
                         .accessibilityIdentifier("assistantDocument")
                 } label: { chip("附件", "paperclip") }.accessibilityIdentifier("assistantAttachments")
-                Button { instructions = true } label: { chip("问屏幕", "iphone") }.accessibilityIdentifier("assistantScreen")
+                Button { reviewingPage = true } label: { chip("问屏幕", "iphone") }.accessibilityIdentifier("assistantScreen")
             }.buttonStyle(.plain)
         }
         .fixedSize(horizontal: false, vertical: true)

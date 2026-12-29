@@ -1,54 +1,23 @@
 import Foundation
-import ImageIO
-import Vision
 
-/// The phone and the paired-Mac test tool use exactly the same offline reader.
-/// No images or recognized text are stored in the conversation or sent to a model.
+/// A local validator shared by the Mac test tool and iPhone. The same
+/// evidence rules apply to OCR and to an explicitly requested visual review.
 enum ShoppingVision {
-    enum Issue: Error { case unreadable }
-
     static func quote(query: String, source: String, data: Data) throws -> AssistantQuote {
-        guard data.count <= 20 * 1024 * 1024,
-              let input = CGImageSourceCreateWithData(data as CFData, nil) else { throw Issue.unreadable }
-        return try read(query: query, source: source) { smallText in
-            // Re-sample the original, not the first pass's text. Changes in
-            // glyph scale can separate a model identifier from the capacity.
-            let limit = smallText ? 2400 : 3600
-            guard let image = CGImageSourceCreateThumbnailAtIndex(input, 0, [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: limit
-            ] as CFDictionary) else { throw Issue.unreadable }
-            return try recognize(image, smallText: smallText)
+        let input = try PageReader.input(data)
+        return try read(query: query, source: source) {
+            try PageReader.lines(input, smallText: $0, region: CGRect(x: 0, y: 0.015, width: 1, height: 0.921))
         }
     }
 
-    // A second pass uses the same image. Never combine a name from one read
-    // with a price from another or override an ambiguous or blocked result.
     static func read(query: String, source: String,
                      recognize: (Bool) throws -> [ShoppingLine]) rethrows -> AssistantQuote {
-        let first = searchResult(query: query, source: source, lines: try recognize(false))
-        guard first.shouldRetryCapture, !Task.isCancelled else { return first }
-        let second = searchResult(query: query, source: source, lines: try recognize(true))
-        if first.evidence == .noMatch && second.evidence == .pageUnconfirmed { return first }
-        return second
-    }
-
-    private static func recognize(_ image: CGImage, smallText: Bool) throws -> [ShoppingLine] {
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.recognitionLanguages = ["zh-Hans", "en-US"]
-        request.usesLanguageCorrection = false
-        if smallText { request.minimumTextHeight = 0.006 }
-        request.regionOfInterest = CGRect(x: 0, y: 0.015, width: 1, height: 0.921)
-        try VNImageRequestHandler(cgImage: image).perform([request])
-        let lines = (request.results ?? []).compactMap { item -> ShoppingLine? in
-            guard let first = item.topCandidates(1).first else { return nil }
-            let rect = item.boundingBox
-            return ShoppingLine(text: first.string, x: rect.minX, y: 1 - rect.maxY,
-                                width: rect.width, height: rect.height)
-        }
-        return lines
+        try TaskPolicy.read({
+            searchResult(query: query, source: source, lines: try recognize($0))
+        }, assess: { $0.shouldRetryCapture ? .insufficient : .confirmed }, choose: { first, second in
+            // Never combine a name from one read with a price from another.
+            first.evidence == .noMatch && second.evidence == .pageUnconfirmed ? first : second
+        }).value
     }
 
     // A query is evidence for the search page only. The offer must still match

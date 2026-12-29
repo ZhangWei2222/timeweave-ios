@@ -1,13 +1,6 @@
 import Foundation
 
-/// A Vision observation in normalized screen coordinates, measured from the top left.
-struct ShoppingLine: Sendable {
-    let text: String
-    let x: Double
-    let y: Double
-    let width: Double
-    let height: Double
-}
+typealias ShoppingLine = PageLine
 
 enum ShoppingComparison {
     static func stopReason(source: String, lines: [ShoppingLine]) -> AssistantQuote? {
@@ -18,7 +11,9 @@ enum ShoppingComparison {
         ]) {
             return AssistantQuote(source: source, terms: "请在平台完成验证或登录后重试", evidence: .verificationRequired)
         }
-        if page.containsAny(["提交订单", "确认订单", "收银台", "立即支付", "支付密码", "付款码"]) {
+        // Numbers in unrelated listings do not invalidate a local price.
+        // Pixel sharing independently enforces the stricter, full-page check.
+        if PageObservation.sensitive(page, includeIdentifiers: false) {
             return AssistantQuote(source: source, terms: "已离开搜索页面，停止识别", evidence: .blocked)
         }
         if page.containsAny(["暂无搜索结果", "没有找到相关", "未找到相关商品"]) {

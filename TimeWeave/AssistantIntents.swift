@@ -9,6 +9,7 @@ import UniformTypeIdentifiers
 final class AssistantInbox: ObservableObject {
     enum Content {
         case text(String)
+        case page(PageScan)
         case comparison(ShoppingRequest)
     }
 
@@ -20,9 +21,10 @@ final class AssistantInbox: ObservableObject {
     static let shared = AssistantInbox()
     @Published private(set) var pending: Draft?
     private(set) var shopping: ShoppingHandoff?
+    private(set) var generation = UUID()
 
-    func beginShopping(scope: String, product: String) {
-        shopping = ShoppingHandoff(scope: scope, product: product, startedAt: Date())
+    func beginShopping(scope: String, product: String, reviewMissing: Bool = false) {
+        shopping = ShoppingHandoff(scope: scope, product: product, startedAt: Date(), reviewMissing: reviewMissing)
     }
 
     func endShopping(scope: String) {
@@ -30,6 +32,7 @@ final class AssistantInbox: ObservableObject {
     }
 
     func resetForServiceChange() {
+        generation = UUID()
         pending = nil
         shopping = nil
         DeviceUserInput.shared.clear()
@@ -46,6 +49,10 @@ final class AssistantInbox: ObservableObject {
 
     func offer(_ text: String) {
         pending = Draft(content: .text(text))
+    }
+
+    func offer(_ page: PageScan) {
+        pending = Draft(content: .page(page))
     }
 
     func offer(_ comparison: ShoppingRequest, ticket: String?) {
@@ -86,10 +93,29 @@ struct AskAssistantScreenIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        let text = try await AssistantReader.image(screenshot.data)
+        let generation = AssistantInbox.shared.generation
+        let page = try await PageReader.scan(data: screenshot.data)
         try Task.checkCancellation()
-        AssistantInbox.shared.offer(try AssistantImport.photos([text]))
+        guard generation == AssistantInbox.shared.generation else { throw CancellationError() }
+        AssistantInbox.shared.offer(page)
         return .result()
+    }
+}
+
+/// A read-only building block for any shortcut with an authorized screenshot.
+/// Do not return page text to other actions or open the host application.
+struct InspectPageIntent: AppIntent {
+    static let title: LocalizedStringResource = "检查页面是否需要补截"
+    static let description = IntentDescription("本机检查页面。retry 表示可补截一次，keep 保留当前图，stop 停止处理。")
+    static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
+    @Parameter(title: "页面截图", supportedTypeIdentifiers: ["public.image"]) var image: IntentFile
+    @Parameter(title: "第几次截屏", default: 1) var attempt: Int
+
+    func perform() async throws -> some IntentResult & ReturnsValue<String> {
+        guard (1...2).contains(attempt) else { return .result(value: "stop") }
+        let page = try await PageReader.scan(data: image.data, includePreview: false)
+        try Task.checkCancellation()
+        return .result(value: page.observation.captureDecision(attempt: attempt).rawValue)
     }
 }
 
@@ -143,17 +169,25 @@ struct CompareShoppingScreensIntent: AppIntent {
         guard let product = ShoppingRequest.normalized(query) else {
             throw LedgerError("请输入 1 到 80 字的商品名和规格。")
         }
-        var offers = [AssistantQuote]()
+        let generation = AssistantInbox.shared.generation
+        var request = ShoppingRequest(product: product, offers: [], scanned: true)
         for (shop, file) in zip(ShoppingRequest.platforms, [taobao, jd, pdd]) {
             try Task.checkCancellation()
             do {
-                offers.append(try await Self.recognize(product, shop, file.data))
+                let quote = try await Self.recognize(product, shop, file.data)
+                request.offers.append(quote)
+                if quote.shouldRetryCapture,
+                   AssistantInbox.shared.shopping?.permitsReview(product: product, echo: ticket) == true,
+                   let scan = try? await PageReader.scan(data: file.data), scan.jpeg != nil {
+                    request.reviewScans[shop] = scan
+                }
             } catch {
-                offers.append(AssistantQuote(source: shop, terms: "图片读取失败，请重新搜索。"))
+                request.offers.append(AssistantQuote(source: shop, terms: "图片读取失败，请重新搜索。"))
             }
         }
         try Task.checkCancellation()
-        AssistantInbox.shared.offer(ShoppingRequest(product: product, offers: offers, scanned: true), ticket: ticket)
+        guard generation == AssistantInbox.shared.generation else { throw CancellationError() }
+        AssistantInbox.shared.offer(request, ticket: ticket)
         return .result()
     }
 

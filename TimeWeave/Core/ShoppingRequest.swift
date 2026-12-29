@@ -5,6 +5,16 @@ struct ShoppingRequest: Identifiable, Sendable {
     var product = ""
     var offers = platforms.map { AssistantQuote(source: $0) }
     var scanned = false
+    var reviewScans: [String: PageScan] = [:]
+
+    // Keep the manually confirmed image bound to the original task and source.
+    // Model prose and OCR fragments from different reads cannot supply a price.
+    func candidate(for source: String, scanID: UUID, from page: PageObservation) -> AssistantQuote? {
+        guard reviewScans[source]?.id == scanID, page.state == .ready, page.canRequestVision,
+              offers.first(where: { $0.source == source })?.shouldRetryCapture == true else { return nil }
+        let quote = ShoppingVision.searchResult(query: product, source: source, lines: page.lines)
+        return quote.amount != nil ? quote : nil
+    }
 
     static let platforms = ["淘宝", "京东", "拼多多"]
     static let shortcutName = "时序比价"
@@ -48,14 +58,21 @@ struct ShoppingHandoff {
     let scope: String
     let product: String
     let startedAt: Date
+    let reviewMissing: Bool
     private(set) var received: UUID?
     private(set) var verified = false
     private var ticket: UUID?
 
-    init(scope: String, product: String, startedAt: Date) {
+    init(scope: String, product: String, startedAt: Date, reviewMissing: Bool = false) {
         self.scope = scope
         self.product = product
         self.startedAt = startedAt
+        self.reviewMissing = reviewMissing
+    }
+
+    func permitsReview(product: String, echo: String?, now: Date = Date()) -> Bool {
+        reviewMissing && ticket != nil && echo == ticket?.uuidString && self.product == product &&
+        received == nil && (0...180).contains(now.timeIntervalSince(startedAt))
     }
 
     mutating func claim(product: String, now: Date = Date()) -> String? {

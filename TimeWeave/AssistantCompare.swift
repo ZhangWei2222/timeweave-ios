@@ -199,13 +199,22 @@ private extension AnalysisServiceSettings {
 
 /// Only a verified run may grant this permission. The home menu can revoke it.
 struct ShoppingAutoRunToggle: View {
+    var supportsPageVision = false
     @EnvironmentObject private var service: AnalysisServiceSettings
     @AppStorage("shopping.authorized.ticket.v1") private var approvedAccount = ""
+    @AppStorage("shopping.preview.missing.v1") private var reviewAccount = ""
 
     var body: some View {
         if approvedAccount == service.shoppingAccount {
+            if supportsPageVision {
+                Toggle("自动查价缺价时预览复核", isOn: Binding(
+                    get: { reviewAccount == service.shoppingAccount },
+                    set: { reviewAccount = $0 ? service.shoppingAccount : "" }
+                ))
+            }
             Button {
                 approvedAccount = ""
+                reviewAccount = ""
                 DeviceUserInput.shared.clear()
             } label: {
                 Label("关闭自动查价", systemImage: "hand.raised")
@@ -267,6 +276,7 @@ struct ShoppingOperation: View {
     let product: String
     let turn: ConversationTurn
     @Binding var comparison: ShoppingRequest?
+    let supportsPageVision: Bool
     let recordQuotes: ([DeviceToolPayload.Quote]) -> Void
     let finish: (DeviceResult.Status, String) -> Void
 
@@ -274,7 +284,10 @@ struct ShoppingOperation: View {
     @Environment(\.scenePhase) private var phase
     @AppStorage("shopping.authorized.ticket.v1") private var approvedAccount = ""
     @AppStorage("shopping.shortcut.confirmed") private var ready = false
+    @AppStorage("shopping.preview.missing.v1") private var reviewAccount = ""
     @State private var optIn = false
+    @State private var reviewMissing = false
+    @State private var selectedScan: PageScan?
     @State private var waiting = false
     @State private var failure: String?
     @State private var showSetup = false
@@ -285,7 +298,11 @@ struct ShoppingOperation: View {
         if let returned = comparison, let handoff = AssistantInbox.shared.shopping,
            handoff.matches(returned, scope: scope),
            let quotes = DeviceToolPayload.checkedQuotes(returned, query: product) {
-            quoteReview(quotes, verified: handoff.verified)
+            if handoff.verified, supportsPageVision, !returned.reviewScans.isEmpty {
+                reviewMissingPages(returned, quotes: quotes)
+            } else {
+                quoteReview(quotes, verified: handoff.verified)
+            }
         } else if waiting {
             ProgressView("正在等待手机返回搜索结果…")
             Text("请保持屏幕解锁。若系统提示找不到快捷指令或运行中断，可返回安装或重试。")
@@ -301,6 +318,11 @@ struct ShoppingOperation: View {
             if let failure { Text(failure).foregroundStyle(.secondary).font(.footnote) }
             if !ready || showSetup { ShoppingInstaller() }
             else { Button("重新添加快捷指令") { showSetup = true }.font(.footnote) }
+            if supportsPageVision {
+                Toggle("本次缺价时逐张复核", isOn: $reviewMissing)
+                Text("本机重试后仍未读清的页面会临时保留预览。每张图片都要经你确认才会发送给视觉模型。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             if approvedAccount == service.shoppingAccount {
                 ShoppingAutoRunToggle()
             } else {
@@ -329,9 +351,43 @@ struct ShoppingOperation: View {
 #endif
         }
         Button("跳过本次查价") {
+            comparison = nil
             AssistantInbox.shared.endShopping(scope: scope)
             finish(.declined, "用户跳过本次查询，没有获得三家可核实的报价。请勿自动重试。")
         }
+    }
+
+    @ViewBuilder
+    private func reviewMissingPages(_ request: ShoppingRequest, quotes: [DeviceToolPayload.Quote]) -> some View {
+        ShoppingReceipt(quotes: quotes)
+        Text("本机未读清以下页面。可以逐张检查，也可以只用现有结果。")
+            .font(.footnote).foregroundStyle(.secondary)
+        ForEach(ShoppingRequest.platforms, id: \.self) { shop in
+            if let scan = request.reviewScans[shop] {
+                Button("复核\(shop)页面") { selectedScan = scan }
+            }
+        }
+        Button("按现有结果分析") { submit(quotes, verified: true) }
+            .buttonStyle(.borderedProminent)
+            .sheet(item: $selectedScan) { scan in
+                if let shop = request.reviewScans.first(where: { $0.value.id == scan.id })?.key {
+                    PageReview(goal: "核对\(shop)搜索的「\(product)」。逐行保留搜索框、筛选栏、标题、规格与标价及其位置。",
+                               client: try? service.makeClient(), confirmation: "采用这条标价", fixedScan: scan,
+                               validate: { page in
+                        request.candidate(for: shop, scanID: scan.id, from: page).map {
+                            "匹配到 \(shop) ¥\($0.price)。请核对截图中的商品、规格和价格。"
+                        }
+                    }) { page in
+                        guard var current = comparison, current.id == request.id,
+                              AssistantInbox.shared.shopping?.matches(current, scope: scope) == true,
+                              let index = current.offers.firstIndex(where: { $0.source == shop }),
+                              let quote = current.candidate(for: shop, scanID: scan.id, from: page) else { return }
+                        current.offers[index] = quote
+                        current.reviewScans[shop] = nil
+                        comparison = current
+                    }
+                }
+            }
     }
 
     @ViewBuilder
@@ -341,8 +397,7 @@ struct ShoppingOperation: View {
             ProgressView("正在核对报价…")
                 .task {
                     guard !Task.isCancelled else { return }
-                    if optIn, quotes.contains(where: { $0.price != nil }) { approvedAccount = service.shoppingAccount }
-                    submit(quotes)
+                    submit(quotes, verified: true)
                 }
         } else {
             Text("旧版快捷指令没有任务标记。请核对以上搜索首屏标价，确认属于本次查询后再交给助手。")
@@ -361,14 +416,17 @@ struct ShoppingOperation: View {
               !waiting, comparison == nil, turn.steeredInputs.isEmpty, turn.deviceSteps.isEmpty,
               ShoppingHandoff.permitsAutomaticLaunch(question: turn.question, product: product)
         else { return }
-        launch()
+        launch(automatic: true)
     }
 
     private func revoke() {
         if approvedAccount == service.shoppingAccount { approvedAccount = "" }
+        if reviewAccount == service.shoppingAccount { reviewAccount = "" }
     }
 
-    private func submit(_ quotes: [DeviceToolPayload.Quote]) {
+    private func submit(_ quotes: [DeviceToolPayload.Quote], verified: Bool = false) {
+        if verified, optIn, quotes.contains(where: { $0.price != nil }) { approvedAccount = service.shoppingAccount }
+        comparison = nil
         AssistantInbox.shared.endShopping(scope: scope)
         guard let output = DeviceToolPayload.json(quotes) else {
             finish(.failed, "本机未能读取本次搜索结果。")
@@ -378,12 +436,14 @@ struct ShoppingOperation: View {
         finish(quotes.contains(where: { $0.price != nil }) ? .succeeded : .failed, output)
     }
 
-    private func launch() {
+    private func launch(automatic: Bool = false) {
         guard let url = ShoppingRequest.shortcutURL(product) else { return }
         comparison = nil
         waiting = true
         failure = nil
-        AssistantInbox.shared.beginShopping(scope: scope, product: product)
+        let offerPreview = automatic ? reviewAccount == service.shoppingAccount : reviewMissing
+        AssistantInbox.shared.beginShopping(scope: scope, product: product,
+                                            reviewMissing: supportsPageVision && offerPreview)
         UIApplication.shared.open(url) { opened in
             if !opened { interrupted() }
         }

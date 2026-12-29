@@ -86,7 +86,8 @@ struct AssistantQuote: Identifiable, Equatable, Sendable {
     var shouldRetryCapture: Bool {
         guard amount == nil, candidates.isEmpty else { return false }
         switch evidence {
-        case .pageUnconfirmed, .unreadable, .noMatch: return true
+        case .pageUnconfirmed, .unreadable, .noMatch:
+            return TaskPolicy.retry(.recapture, evidence: .insufficient, attempts: 1)
         default: return false
         }
     }
